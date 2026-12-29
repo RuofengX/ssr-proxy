@@ -1,5 +1,5 @@
 [Unit]
-Description=SSR subscription to local HTTP/SOCKS proxy (mihomo)
+Description=Single-process SSR/AnyTLS subscription proxy with smart per-domain routing
 After=network-online.target
 Wants=network-online.target
 

@@ -1,447 +1,427 @@
 #!/usr/bin/env python3
-"""隔离集成测试。只使用临时目录和 17xxx/19xxx 测试端口。"""
+"""Isolated integration test: mock subscription + mock AnyTLS nodes, no network.
+
+Run: python3 tests/integration.py [path-to-ssr-proxy]
+Uses temporary dirs and ports 17890/17893/18xxx.
+"""
 
 import base64
-import http.client
-import http.server
 import json
 import os
 from pathlib import Path
 import shutil
 import signal
 import socket
+import ssl
+import struct
 import subprocess
 import sys
 import tempfile
 import threading
 import time
-import urllib.parse
 
 ROOT = Path(__file__).resolve().parents[1]
 BINARY = Path(sys.argv[1] if len(sys.argv) > 1 else ROOT / "target/debug/ssr-proxy").resolve()
-NAMES = ["001 法国 Large A", "002 德国 Large B", "003 荷兰 Large C"]
-ALPHA = "alpha.test"
-BETA = "beta.test"
-GENERIC = "https://www.gstatic.com/generate_204"
-ALPHA_URL = "https://alpha.test/"
-BETA_URL = "https://beta.test/"
 
-FAKE_MIHOMO = r'''#!/usr/bin/env python3
-import json
-import os
-from pathlib import Path
-import re
-import signal
-import sys
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, unquote, urlparse
+CMD_WASTE, CMD_SYN, CMD_PSH, CMD_FIN = 0, 1, 2, 3
+CMD_SETTINGS, CMD_ALERT = 4, 5
+CMD_SYNACK, CMD_HEART_REQ, CMD_HEART_RESP, CMD_SERVER_SETTINGS = 7, 8, 9, 10
 
-state = Path(os.environ["FAKE_STATE_DIR"])
-port = int(os.environ["FAKE_CONTROLLER_PORT"])
 
-def read_json(name, default):
-    try:
-        return json.loads((state / name).read_text())
-    except FileNotFoundError:
-        return default
+def frame(cmd, sid=0, data=b""):
+    return bytes([cmd]) + struct.pack(">IH", sid, len(data)) + data
 
-def write_json(name, value):
-    (state / name).write_text(json.dumps(value, ensure_ascii=False))
 
-class Handler(BaseHTTPRequestHandler):
-    def log_message(self, *args):
-        pass
+CERT_PEM = """-----BEGIN CERTIFICATE-----
+MIIBmjCCASGgAwIBAgIUEFKbxxFgGthHxNPH17XDJikTSYwwCgYIKoZIzj0EAwMw
+ITEfMB0GA1UEAwwWcmNnZW4gc2VsZiBzaWduZWQgY2VydDAgFw03NTAxMDEwMDAw
+MDBaGA80MDk2MDEwMTAwMDAwMFowITEfMB0GA1UEAwwWcmNnZW4gc2VsZiBzaWdu
+ZWQgY2VydDB2MBAGByqGSM49AgEGBSuBBAAiA2IABGeyfdD2yCejZiQDZzWINmvg
+do+4AnOaGVr8XDfjiEV0EXeZ9k22DhlpBcFfdKrPNMzp+S41noclAUenxgR/KTqx
+cG1x5fwIfiopGnbMkPV4HeHLblqqjBa1/L8RU5315KMYMBYwFAYDVR0RBA0wC4IJ
+bm9kZS50ZXN0MAoGCCqGSM49BAMDA2cAMGQCMDZPNkUMzVq55lxuzIjbxZyUDh0A
+tfk5JIOh55/ZJ8WzFFoM2Va9yibyGXXhK6vvNgIwZb8VonJoAAaE2YTZAXem8Fq7
+RHwxy72QQsSzFgwtUADJTWOuMI5+6C9tjq0oMJbz
+-----END CERTIFICATE-----"""
 
-    def send_json(self, status, value):
-        body = json.dumps(value, ensure_ascii=False).encode()
-        self.send_response(status)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
+KEY_PEM = """-----BEGIN PRIVATE KEY-----
+MIG2AgEAMBAGByqGSM49AgEGBSuBBAAiBIGeMIGbAgEBBDBJOxeZqxDkz3APTUN6
+tDchz3YF1xy4Qqcfe8QcrH42lZ4GxLY0GXci8txbb1iwmEGhZANiAARnsn3Q9sgn
+o2YkA2c1iDZr4HaPuAJzmhla/Fw344hFdBF3mfZNtg4ZaQXBX3SqzzTM6fkuNZ6H
+JQFHp8YEfyk6sXBtceX8CH4qKRp2zJD1eB3hy25aqowWtfy/EVOd9eQ=
+-----END PRIVATE KEY-----"""
 
-    def do_GET(self):
-        parsed = urlparse(self.path)
-        if parsed.path == "/version":
-            self.send_json(200, {"version": "fake-mihomo"})
-            return
-        if parsed.path == "/connections":
-            connections = [{"metadata": item} for item in read_json("connections.json", [])]
-            self.send_json(200, {"connections": connections, "downloadTotal": 0, "uploadTotal": 0})
-            return
-        match = re.fullmatch(r"/proxies/([^/]+)/delay", parsed.path)
-        if match:
-            node = unquote(match.group(1))
-            url = parse_qs(parsed.query)["url"][0]
-            delay = read_json("delays.json", {}).get(node + "|" + url, 100)
-            if delay and delay > 0:
-                self.send_json(200, {"delay": delay})
-            else:
-                self.send_json(502, {"message": "probe failed"})
-            return
-        self.send_json(404, {"message": "not found"})
 
-    def do_PUT(self):
-        length = int(self.headers.get("Content-Length", "0"))
-        body = json.loads(self.rfile.read(length) or b"{}")
-        parsed = urlparse(self.path)
-        if parsed.path == "/configs":
-            reloads = read_json("reloads.json", {"count": 0})
-            reloads["count"] += 1
-            write_json("reloads.json", reloads)
-            self.send_json(204, {})
-            return
-        match = re.fullmatch(r"/proxies/([^/]+)", parsed.path)
-        if match:
-            group = unquote(match.group(1))
-            config = Path(sys.argv[sys.argv.index("-f") + 1]).read_text()
-            groups = set(re.findall(r"^  - name: (D_[0-9A-F]+|PROXY|EXCHANGE|ALL_NODES)$", config, re.M))
-            if group not in groups:
-                self.send_json(404, {"message": "group not loaded"})
+def make_cert(tmpdir):
+    cert = tmpdir / "cert.pem"
+    key = tmpdir / "key.pem"
+    cert.write_text(CERT_PEM)
+    key.write_text(KEY_PEM)
+    return cert, key
+
+
+class MockNode:
+    """Minimal AnyTLS server that answers HTTP probes itself."""
+
+    def __init__(self, port, password, cert, key, name, ok=True):
+        self.port = port
+        self.password = password
+        self.name = name
+        self.ok = ok
+        self.hits = 0
+        self.lock = threading.Lock()
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.load_cert_chain(str(cert), str(key))
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.sock.bind(("127.0.0.1", port))
+        self.sock.listen(16)
+        self.ctx = ctx
+        self.thread = threading.Thread(target=self.serve, daemon=True)
+        self.thread.start()
+
+    def serve(self):
+        while True:
+            try:
+                raw, _ = self.sock.accept()
+            except OSError:
                 return
-            selections = read_json("selections.json", {})
-            selections[group] = body["name"]
-            write_json("selections.json", selections)
-            self.send_json(204, {})
-            return
-        self.send_json(404, {"message": "not found"})
+            threading.Thread(target=self.handle, args=(raw,), daemon=True).start()
 
-ThreadingHTTPServer(("127.0.0.1", port), Handler).serve_forever()
-'''
+    def recv_exact(self, conn, n):
+        buf = b""
+        while len(buf) < n:
+            chunk = conn.recv(n - len(buf))
+            if not chunk:
+                raise EOFError
+            buf += chunk
+        return buf
 
+    def read_frame(self, conn):
+        hdr = self.recv_exact(conn, 7)
+        cmd = hdr[0]
+        sid, length = struct.unpack(">IH", hdr[1:])
+        data = self.recv_exact(conn, length) if length else b""
+        return cmd, sid, data
 
-def b64(text):
-    return base64.urlsafe_b64encode(text.encode()).decode().rstrip("=")
-
-
-def subscription(names=None):
-    names = NAMES if names is None else names
-    lines = []
-    for index, name in enumerate(names):
-        short_name = name if name[:1].isalpha() else name[4:]
-        raw = f"127.0.0.{index + 10}:10001:origin:aes-256-cfb:plain:{b64('test-password')}/?remarks={b64(short_name)}"
-        lines.append("ssr://" + b64(raw))
-    return ("\n".join(lines)).encode()
-
-
-def free_ports():
-    for port in [17890, 17892, 17893, 18080, 19090, 11053]:
-        with socket.socket() as sock:
-            if sock.connect_ex(("127.0.0.1", port)) == 0:
-                raise RuntimeError(f"test port {port} is occupied")
-
-
-def api(port, method, path, value=None):
-    body = None if value is None else json.dumps(value).encode()
-    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
-    headers = {"Content-Type": "application/json"} if body is not None else {}
-    connection.request(method, path, body=body, headers=headers)
-    response = connection.getresponse()
-    data = json.loads(response.read())
-    connection.close()
-    if response.status != 200:
-        raise AssertionError(f"API {method} {path}: {response.status}: {data}")
-    return data
-
-
-def pins():
-    stats = api(17893, "GET", "/v1/stats")
-    return {item["domain"]: item["node"] for item in stats["domains"]}
-
-
-def wait_for(predicate, seconds=20):
-    deadline = time.monotonic() + seconds
-    last = None
-    while time.monotonic() < deadline:
+    def handle(self, raw):
         try:
-            last = predicate()
-            if last:
-                return last
-        except (OSError, AssertionError):
+            conn = self.ctx.wrap_socket(raw, server_side=True)
+            digest = self.recv_exact(conn, 32)
+            pad_len = struct.unpack(">H", self.recv_exact(conn, 2))[0]
+            if pad_len:
+                self.recv_exact(conn, pad_len)
+            import hashlib
+            if digest != hashlib.sha256(self.password.encode()).digest():
+                conn.close()
+                return
+            streams = {}
+            while True:
+                cmd, sid, data = self.read_frame(conn)
+                if cmd == CMD_WASTE or cmd == CMD_SETTINGS:
+                    continue
+                if cmd == CMD_HEART_REQ:
+                    conn.sendall(frame(CMD_HEART_RESP, 0))
+                    continue
+                if cmd == CMD_SYN:
+                    streams[sid] = {"dest": None, "requested": False}
+                    continue
+                if cmd == CMD_FIN:
+                    streams.pop(sid, None)
+                    continue
+                if cmd == CMD_PSH:
+                    state = streams.get(sid)
+                    if state is None:
+                        continue
+                    if state["dest"] is None:
+                        # first PSH payload is a SOCKS address
+                        if len(data) >= 4 and data[0] == 0x03:
+                            host_len = data[1]
+                            state["dest"] = data[2:2 + host_len].decode()
+                            state["port"] = struct.unpack(">H", data[2 + host_len:4 + host_len])[0]
+                        elif data[0] == 0x01:
+                            state["dest"] = ".".join(str(b) for b in data[1:5])
+                            state["port"] = struct.unpack(">H", data[5:7])[0]
+                        continue
+                    if state["requested"]:
+                        continue
+                    state["requested"] = True
+                    with self.lock:
+                        self.hits += 1
+                    if not self.ok:
+                        conn.sendall(frame(CMD_FIN, sid))
+                        continue
+                    body = b"ok"
+                    response = (
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n" + body
+                    )
+                    conn.sendall(frame(CMD_PSH, sid, response[:64]))
+                    if len(response) > 64:
+                        conn.sendall(frame(CMD_PSH, sid, response[64:]))
+                    conn.sendall(frame(CMD_FIN, sid))
+        except Exception:
             pass
-        time.sleep(0.1)
-    raise AssertionError(f"condition was not met; last value: {last}")
+        finally:
+            try:
+                raw.close()
+            except OSError:
+                pass
+
+    def close(self):
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+
+def start_subscription_server(port, body):
+    import http.server
+    payload = base64.urlsafe_b64encode(body.encode()).decode().rstrip("=")
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            data = payload.encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def log_message(self, *args):
+            pass
+
+    srv = http.server.HTTPServer(("127.0.0.1", port), Handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv
+
+
+def anytls_link(name, port, password, sni="node.test"):
+    return f"anytls://{password}@{('127.0.0.1')}:{port}?sni={sni}&insecure=1#{name}"
+
+
+def wait_port(port, timeout=10):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=0.2):
+                return True
+        except OSError:
+            time.sleep(0.05)
+    return False
+
+
+def http_via_socks(port, host="example.test"):
+    """Send a SOCKS5 CONNECT and a HTTP GET, return first status line."""
+    s = socket.create_connection(("127.0.0.1", port), timeout=20)
+    try:
+        s.sendall(b"\x05\x01\x00")
+        assert s.recv(2) == b"\x05\x00"
+        name = host.encode()
+        s.sendall(b"\x05\x01\x00\x03" + bytes([len(name)]) + name + struct.pack(">H", 80))
+        assert s.recv(10)[:2] == b"\x05\x00"
+        s.sendall(f"GET / HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n".encode())
+        data = b""
+        while b"\r\n" not in data and len(data) < 4096:
+            chunk = s.recv(4096)
+            if not chunk:
+                break
+            data += chunk
+        return data.split(b"\r\n", 1)[0].decode(errors="replace")
+    finally:
+        s.close()
+
+
+def control(port, method, path, body=None):
+    import urllib.request
+    req = urllib.request.Request(
+        f"http://127.0.0.1:{port}{path}",
+        method=method,
+        data=None if body is None else json.dumps(body).encode(),
+        headers={"Content-Type": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            return resp.status, json.loads(resp.read())
+    except urllib.error.HTTPError as err:
+        return err.code, json.loads(err.read())
 
 
 def main():
-    free_ports()
-    temp = Path(tempfile.mkdtemp(prefix="ssr-proxy-test-"))
-    process = None
-    real_mihomo = None
-    subscription_server = None
-    try:
-        (temp / "bin").mkdir()
-        (temp / "run").mkdir()
-        fake = temp / "bin/fake-mihomo"
-        fake.write_text(FAKE_MIHOMO)
-        fake.chmod(0o755)
-        delays = {}
-        for index, node in enumerate(NAMES):
-            delays[node + "|" + GENERIC] = 20 + index * 10
-            delays[node + "|https://www.google.com/generate_204"] = 20 + index * 10
-        delays.update({
-            NAMES[0] + "|" + ALPHA_URL: 0,
-            NAMES[1] + "|" + ALPHA_URL: 80,
-            NAMES[2] + "|" + ALPHA_URL: 100,
-            NAMES[0] + "|" + BETA_URL: 50,
-            NAMES[1] + "|" + BETA_URL: 0,
-            NAMES[2] + "|" + BETA_URL: 40,
-        })
-        (temp / "delays.json").write_text(json.dumps(delays, ensure_ascii=False))
-        (temp / "connections.json").write_text(json.dumps([
-            {"host": ALPHA, "destinationIP": "203.0.113.1"},
-            {"host": BETA, "destinationIP": "203.0.113.2"},
-        ]))
+    if not BINARY.exists():
+        print(f"binary not found: {BINARY}", file=sys.stderr)
+        return 2
+    tmp = Path(tempfile.mkdtemp(prefix="ssr-proxy-test-"))
+    cert, key = make_cert(tmp)
+    password = "test-password"
+    sub_port = 18081
+    proxy_port = 17890
+    control_port = 17893
+    node_ports = [18091, 18092, 18093, 18094]
+    nodes = [
+        MockNode(node_ports[0], password, cert, key, "Large 香港01", ok=True),
+        MockNode(node_ports[1], password, cert, key, "Large 日本01", ok=True),
+        MockNode(node_ports[2], password, cert, key, "Lil 台湾01", ok=True),
+    ]
+    # node_ports[3] stays closed to simulate a dead favourite
+    links = "\n".join(
+        [
+            anytls_link("Large 香港01", node_ports[0], password),
+            anytls_link("Large 日本01", node_ports[1], password),
+            anytls_link("Large 已经掉了", node_ports[3], password),
+            anytls_link("Lil 台湾01", node_ports[2], password),
+        ]
+    )
+    srv = start_subscription_server(sub_port, links)
 
-        class SubscriptionHandler(http.server.BaseHTTPRequestHandler):
-            def log_message(self, *args):
-                pass
-
-            def do_GET(self):
-                body = subscription()
-                self.send_response(200)
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-
-        subscription_server = http.server.HTTPServer(("127.0.0.1", 18080), SubscriptionHandler)
-        threading.Thread(target=subscription_server.serve_forever, daemon=True).start()
-
-        environment = os.environ.copy()
-        environment.update({
-            "SUB_URL": "http://127.0.0.1:18080/subscription",
-            "DATA_DIR": str(temp),
-            "MIHOMO_BIN": str(fake),
-            "PROXY_PORT": "17890",
-            "REDIR_PORT": "17892",
-            "CONTROL_PORT": "17893",
-            "CONTROLLER_PORT": "19090",
-            "DNS_PORT": "11053",
+    env = os.environ.copy()
+    env.update(
+        {
+            "SUB_URL": f"http://127.0.0.1:{sub_port}/sub",
+            "PROXY_PORT": str(proxy_port),
+            "CONTROL_PORT": str(control_port),
+            "DATA_DIR": str(tmp / "data"),
+            "FAVORITE_PATTERNS": "^Large",
+            "ROUTE_TTL_SECONDS": "2",
+            "PROBE_TIMEOUT_MS": "1500",
+            "CONNECT_TIMEOUT_MS": "2000",
+            "FAIL_COOLDOWN_SECONDS": "1",
             "REFRESH_MINUTES": "0",
-            "CONNECTION_POLL_INTERVAL_SECONDS": "1",
-            "NODE_CHECK_INTERVAL_SECONDS": "1",
-            "TARGET_CHECK_INTERVAL_SECONDS": "1",
-            "PROBE_INTERVAL_SECONDS": "2",
-            "DOMAIN_ROTATE_INTERVAL_SECONDS": "1",
-            "DOMAIN_STATS_MIN_CONNECTIONS": "1",
-            "PROBE_TIMEOUT_MS": "500",
-            "FAKE_STATE_DIR": str(temp),
-            "FAKE_CONTROLLER_PORT": "19090",
-        })
-        log = open(temp / "wrapper.log", "w")
-        process = subprocess.Popen(
-            [str(BINARY)],
-            env=environment,
-            stdout=log,
-            stderr=subprocess.STDOUT,
-            start_new_session=True,
+        }
+    )
+    log_file = tmp / "ssr-proxy.log"
+    proc = subprocess.Popen(
+        [str(BINARY)], env=env, stdout=log_file.open("w"), stderr=subprocess.STDOUT
+    )
+    failures = []
+    results = []
+
+    def check(name, cond, detail=""):
+        results.append((name, cond, detail))
+        if not cond:
+            failures.append(f"{name}: {detail}")
+
+    try:
+        assert wait_port(proxy_port), "proxy did not bind"
+        assert wait_port(control_port), "control API did not bind"
+        time.sleep(0.3)
+
+        # 1. favourites discovered from regex, dead favourite is skipped.
+        status, stats = control(control_port, "GET", "/v1/stats")
+        check("stats 200", status == 200, str(status))
+        check("favourite count", stats["favorite_count"] == 3, str(stats["favorite_count"]))
+        check("node count", stats["node_count"] == 4, str(stats["node_count"]))
+
+        # 2. first SOCKS request races favourites and gets a working one.
+        line = http_via_socks(proxy_port, "alpha.test")
+        check("socks request succeeds", "200 OK" in line, line)
+        status, stats = control(control_port, "GET", "/v1/stats")
+        routes = {r["target"]: r for r in stats["routes"]}
+        check("route pinned", "alpha.test:80" in routes, str(routes))
+        pinned = routes.get("alpha.test:80", {}).get("node")
+        check(
+            "pinned to a favourite",
+            pinned in ("Large 香港01", "Large 日本01"),
+            str(pinned),
+        )
+        hits_after_first = sum(n.hits for n in nodes)
+
+        # 3. second request reuses the pinned node (no new probes).
+        line = http_via_socks(proxy_port, "alpha.test")
+        check("second request succeeds", "200 OK" in line, line)
+        check(
+            "pin reused without extra probe",
+            sum(n.hits for n in nodes) == hits_after_first + 1,
+            f"{sum(n.hits for n in nodes)} vs {hits_after_first + 1}",
         )
 
-        initial = wait_for(lambda: (lambda p: p if len(p) == 2 and p.get(ALPHA) != p.get(BETA) else None)(pins()))
-        assert initial[ALPHA] != initial[BETA], f"domains did not split: {initial}"
-        assert initial[ALPHA] == NAMES[1], initial
-        assert initial[BETA] == NAMES[0], initial
-        print("[ok] different domains use different nodes:", initial)
+        # 4. after TTL expiry, the destination is probed again.
+        time.sleep(2.3)
+        line = http_via_socks(proxy_port, "alpha.test")
+        check("request after TTL succeeds", "200 OK" in line, line)
+        check(
+            "TTL triggers re-probe",
+            sum(n.hits for n in nodes) > hits_after_first + 1,
+            str(sum(n.hits for n in nodes)),
+        )
 
-        time.sleep(2)
-        assert pins() == initial, f"sticky assignments changed without failure: {pins()}"
-        print("[ok] domains keep the same nodes while probes pass")
+        # 5. control API /v1/test probes favourites (and all_nodes=true probes all).
+        status, test = control(
+            control_port,
+            "POST",
+            "/v1/test",
+            {"targets": ["http://beta.test/"], "timeout_ms": 1500},
+        )
+        check("test 200", status == 200, str(status))
+        entries = test["results"][0]["nodes"]
+        check("test covers favourites", len(entries) == 3, str(len(entries)))
+        check("test has a working best", test["results"][0]["best"] in ("Large 香港01", "Large 日本01"), str(test["results"][0]))
 
-        delays[NAMES[1] + "|" + GENERIC] = 0
-        delays[NAMES[1] + "|https://www.google.com/generate_204"] = 0
-        (temp / "delays.json").write_text(json.dumps(delays, ensure_ascii=False))
-        failover_start = time.monotonic()
-        changed = wait_for(lambda: (lambda p: p if p.get(ALPHA) != initial[ALPHA] else None)(pins()))
-        failover_seconds = time.monotonic() - failover_start
-        assert failover_seconds < 8.0, failover_seconds
-        assert changed[ALPHA] == NAMES[2], changed
-        assert changed[BETA] == initial[BETA], changed
-        print(f"[ok] failed active probe switches only the affected domain in {failover_seconds:.2f}s:", changed)
+        # 6. dynamic favourites change: only ^Lil now.
+        status, fav = control(control_port, "POST", "/v1/favorites", {"patterns": ["^Lil"]})
+        check("favorites 200", status == 200, str(status))
+        check("favorites updated", fav["favorites"] == ["Lil 台湾01"], str(fav["favorites"]))
+        control(control_port, "POST", "/v1/clear", {})
+        line = http_via_socks(proxy_port, "gamma.test")
+        check("gamma succeeds via new favourite", "200 OK" in line, line)
+        status, stats = control(control_port, "GET", "/v1/stats")
+        gamma = next(r for r in stats["routes"] if r["target"] == "gamma.test:80")
+        check("gamma pinned to Lil", gamma["node"] == "Lil 台湾01", gamma["node"])
 
-        result = api(17893, "POST", "/v1/test", {
-            "targets": [ALPHA],
-            "target_set": {"name": "work", "targets": [BETA]},
-        })
-        assert result["target_set"] == "work"
-        assert result["source"] == "request"
-        assert result["best"]["node"] == NAMES[2], result["best"]
-        assert result["best"]["success"] == 2
-        assert result["best"]["success_rate"] == 1.0
-        assert result["best"]["average_delay_ms"] == 70
-        assert len(result["nodes"]) == 3
-        assert all(len(node["results"]) == 2 for node in result["nodes"])
-        print("[ok] control API tests every node and returns the best node with details")
+        # 7. pinned node breaks -> request re-picks another favourite.
+        control(control_port, "POST", "/v1/favorites", {"patterns": ["^Large"]})
+        control(control_port, "POST", "/v1/clear", {})
+        line = http_via_socks(proxy_port, "delta.test")
+        check("delta initial ok", "200 OK" in line, line)
+        status, stats = control(control_port, "GET", "/v1/stats")
+        delta_node = next(r["node"] for r in stats["routes"] if r["target"] == "delta.test:80")
+        target_node = next(n for n in nodes if n.name == delta_node)
+        target_node.ok = False
+        time.sleep(1.2)  # let failure cooldown from the prior probe expire
+        line = http_via_socks(proxy_port, "delta.test")
+        check("failover request ok", "200 OK" in line, line)
+        status, stats = control(control_port, "GET", "/v1/stats")
+        delta_after = next(r["node"] for r in stats["routes"] if r["target"] == "delta.test:80")
+        check("failover switched node", delta_after != delta_node, f"{delta_node} -> {delta_after}")
+        target_node.ok = True
 
-        from_stats = api(17893, "POST", "/v1/test", {})
-        assert from_stats["source"] == "connection-stats"
-        assert from_stats["targets"] == [ALPHA_URL, BETA_URL]
-        assert from_stats["best"]["node"] == NAMES[2]
-        print("[ok] control API reuses frequent targets from connection statistics")
+        # 8. all favourites fail -> fall back to non-favourite node.
+        for n in nodes:
+            if n.name.startswith("Large"):
+                n.ok = False
+        control(control_port, "POST", "/v1/clear", {})
+        time.sleep(1.2)
+        line = http_via_socks(proxy_port, "epsilon.test")
+        check("fallback succeeds", "200 OK" in line, line)
+        status, stats = control(control_port, "GET", "/v1/stats")
+        eps = next(r for r in stats["routes"] if r["target"] == "epsilon.test:80")
+        check("fell back to Lil node", eps["node"] == "Lil 台湾01", eps["node"])
 
-        stats = api(17893, "GET", "/v1/stats")
-        assert len(stats["node_health"]) >= 3
-        assert len(stats["target_health"]) >= 6
-        assert stats["pool"]["workers"] >= 1
-        assert stats["pool"]["redundancy"] >= 2
-        assert stats["proxy_node"] == NAMES[0]
-        print("[ok] stats report probe pool and proxy selection")
-        config = (temp / "run/config.yaml").read_text()
-        for item in stats["domains"]:
-            assert f"  - name: {item['group']}" in config
-            assert f"  - DOMAIN,{item['domain']},{item['group']}" in config
-        assert "mixed-port: 17890" in config
-        assert "external-controller: 127.0.0.1:19090" in config
-        print("[ok] generated config contains sticky groups and isolated test ports")
-        mihomo_test = os.environ.get("MIHOMO_TEST_BIN")
-        if mihomo_test:
-            subprocess.run(
-                [mihomo_test, "-t", "-d", str(temp / "run"), "-f", str(temp / "run/config.yaml")],
-                check=True,
-                timeout=20,
-            )
-            print("[ok] real mihomo accepted the generated dynamic config")
-
-            os.killpg(process.pid, signal.SIGTERM)
-            process.wait(timeout=5)
-            process = None
-            real_log = open(temp / "real-mihomo.log", "w")
-            real_mihomo = subprocess.Popen(
-                [mihomo_test, "-d", str(temp / "run"), "-f", str(temp / "run/config.yaml")],
-                stdout=real_log,
-                stderr=subprocess.STDOUT,
-                start_new_session=True,
-            )
-            wait_for(lambda: api(19090, "GET", "/version"))
-            group = stats["domains"][0]["group"]
-            node = stats["domains"][0]["node"]
-            encoded_group = urllib.parse.quote(group, safe="")
-
-            def real_put(path, value):
-                connection = http.client.HTTPConnection("127.0.0.1", 19090, timeout=10)
-                body = json.dumps(value).encode()
-                connection.request("PUT", path, body=body, headers={"Content-Type": "application/json"})
-                response = connection.getresponse()
-                response.read()
-                status = response.status
-                connection.close()
-                assert status == 204, (path, status)
-
-            real_put(f"/proxies/{encoded_group}", {"name": node})
-            real_put("/configs?force=true", {"path": str(temp / "run/config.yaml")})
-            os.killpg(real_mihomo.pid, signal.SIGTERM)
-            real_mihomo.wait(timeout=5)
-            real_mihomo = None
-            print("[ok] real mihomo supported group selection and hot reload APIs")
-        print("PASS: all integration checks")
-    except Exception:
-        if (temp / "wrapper.log").exists():
-            print("\n--- wrapper log ---\n" + (temp / "wrapper.log").read_text())
+        # 9. invalid favourite regex is rejected.
+        status, err = control(control_port, "POST", "/v1/favorites", {"patterns": ["["]})
+        check("bad regex rejected", status == 400, str(status))
+    except Exception as exc:
+        print("EXCEPTION:", exc)
+        print((tmp / "ssr-proxy.log").read_text() if (tmp / "ssr-proxy.log").exists() else "")
         raise
     finally:
-        if real_mihomo is not None and real_mihomo.poll() is None:
-            os.killpg(real_mihomo.pid, signal.SIGTERM)
-            real_mihomo.wait(timeout=5)
-        if process is not None and process.poll() is None:
-            os.killpg(process.pid, signal.SIGTERM)
-            process.wait(timeout=5)
-        if subscription_server is not None:
-            subscription_server.shutdown()
-            subscription_server.server_close()
-        shutil.rmtree(temp)
+        proc.send_signal(signal.SIGTERM)
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+        for n in nodes:
+            n.close()
+        srv.shutdown()
+        shutil.rmtree(tmp, ignore_errors=True)
 
-
-def fallback_test():
-    free_ports()
-    eu_names = ["\u6cd5\u56fd Large A", "\u5fb7\u56fd Large B"]
-    asia_names = ["\u65e5\u672c Large C", "\u9999\u6e2f Large D"]
-    names = eu_names + asia_names
-    parsed_names = [f"{index + 1:03d} {name}" for index, name in enumerate(names)]
-    temp = Path(tempfile.mkdtemp(prefix="ssr-proxy-fallback-"))
-    process = None
-    server = None
-    try:
-        (temp / "bin").mkdir()
-        (temp / "run").mkdir()
-        fake = temp / "bin/fake-mihomo"
-        fake.write_text(FAKE_MIHOMO)
-        fake.chmod(0o755)
-        urls = [GENERIC, "https://www.google.com/generate_204"]
-        delays = {}
-        for node in parsed_names:
-            for url in urls:
-                delays[node + "|" + url] = 0
-        (temp / "delays.json").write_text(json.dumps(delays, ensure_ascii=False))
-        (temp / "connections.json").write_text("[]")
-
-        class SubscriptionHandler(http.server.BaseHTTPRequestHandler):
-            def log_message(self, *args):
-                pass
-
-            def do_GET(self):
-                body = subscription(names)
-                self.send_response(200)
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-
-        server = http.server.HTTPServer(("127.0.0.1", 18080), SubscriptionHandler)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
-        environment = os.environ.copy()
-        environment.update({
-            "SUB_URL": "http://127.0.0.1:18080/subscription",
-            "DATA_DIR": str(temp),
-            "MIHOMO_BIN": str(fake),
-            "PROXY_PORT": "17890",
-            "REDIR_PORT": "17892",
-            "CONTROL_PORT": "17893",
-            "CONTROLLER_PORT": "19090",
-            "DNS_PORT": "11053",
-            "REFRESH_MINUTES": "0",
-            "CONNECTION_POLL_INTERVAL_SECONDS": "1",
-            "NODE_CHECK_INTERVAL_SECONDS": "1",
-            "TARGET_CHECK_INTERVAL_SECONDS": "1",
-            "PROBE_INTERVAL_SECONDS": "2",
-            "DOMAIN_ROTATE_INTERVAL_SECONDS": "1",
-            "DOMAIN_STATS_MIN_CONNECTIONS": "1",
-            "PROBE_TIMEOUT_MS": "500",
-            "FAKE_STATE_DIR": str(temp),
-            "FAKE_CONTROLLER_PORT": "19090",
-        })
-        log = open(temp / "wrapper.log", "w")
-        process = subprocess.Popen(
-            [str(BINARY)],
-            env=environment,
-            stdout=log,
-            stderr=subprocess.STDOUT,
-            start_new_session=True,
-        )
-        time.sleep(3)
-        for url in urls:
-            delays[parsed_names[2] + "|" + url] = 40
-        (temp / "delays.json").write_text(json.dumps(delays, ensure_ascii=False))
-        wait_for(
-            lambda: api(17893, "GET", "/v1/stats")["proxy_node"] == parsed_names[2],
-            seconds=25,
-        )
-        selections = json.loads((temp / "selections.json").read_text())
-        assert selections.get("PROXY") == "ALL_NODES", selections
-        assert selections.get("ALL_NODES") == parsed_names[2], selections
-        print("[ok] fallback to ALL_NODES recovers when Europe candidates are dead")
-        print("PASS: fallback integration checks")
-    except Exception:
-        if (temp / "wrapper.log").exists():
-            print("\n--- wrapper log ---\n" + (temp / "wrapper.log").read_text())
-        raise
-    finally:
-        if process is not None and process.poll() is None:
-            os.killpg(process.pid, signal.SIGTERM)
-            process.wait(timeout=5)
-        if server is not None:
-            server.shutdown()
-            server.server_close()
-        shutil.rmtree(temp)
+    for name, ok, detail in results:
+        print(("PASS " if ok else "FAIL ") + name + ("" if ok else f"  [{detail}]"))
+    if failures:
+        print("--- ssr-proxy log ---")
+        print((tmp / "ssr-proxy.log").read_text() if (tmp / "ssr-proxy.log").exists() else "")
+    print(f"{sum(1 for _, ok, _ in results if ok)}/{len(results)} checks passed")
+    return 1 if failures else 0
 
 
 if __name__ == "__main__":
-    main()
-    fallback_test()
+    sys.exit(main())

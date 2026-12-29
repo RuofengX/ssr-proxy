@@ -1,217 +1,342 @@
-use crate::controller::{json_quote, parse_json, Json};
-use crate::scheduler::target_url;
-use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
-use std::sync::mpsc::{Sender, SyncSender};
-use std::thread;
+//! Local control API on 127.0.0.1:CONTROL_PORT (loopback only).
+//!
+//! - `GET /v1/stats` — favourites, pinned routes, last probe results.
+//! - `POST /v1/favorites` — `{"patterns":[...], "nodes":[...]}` replace favourite selector.
+//! - `POST /v1/test` — `{"targets":[...], "all_nodes":false}` probe nodes for targets now.
+//! - `POST /v1/clear` — `{"target":"host:port"}` or `{}` drop pinned route(s).
+
+use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::Duration;
 
-#[derive(Debug)]
-pub struct TestRequest {
-    pub targets: Vec<String>,
-    pub target_set: Option<String>,
-}
+use serde::Deserialize;
+use serde_json::{json, Value};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
 
-#[derive(Debug)]
-pub enum ControlRequest {
-    Test(TestRequest, SyncSender<(u16, String)>),
-    Stats(SyncSender<String>),
-}
+use crate::probe::{probe, Destination, ProbeResult, Scheme};
+use crate::router::Router;
 
-pub fn spawn(port: u16, sender: Sender<ControlRequest>) -> Result<(), String> {
-    let listener = TcpListener::bind(("127.0.0.1", port))
-        .map_err(|e| format!("bind control API at 127.0.0.1:{port}: {e}"))?;
-    thread::spawn(move || {
-        for stream in listener.incoming() {
-            match stream {
-                Ok(stream) => {
-                    let sender = sender.clone();
-                    thread::spawn(move || handle(stream, sender));
-                }
-                Err(err) => eprintln!("ssr-proxy: control API accept failed: {err}"),
+pub async fn serve(port: u16, router: Arc<Router>) -> Result<(), String> {
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let listener = TcpListener::bind(addr)
+        .await
+        .map_err(|e| format!("bind control {addr}: {e}"))?;
+    eprintln!("ssr-proxy: control API at http://{addr}");
+    loop {
+        let (stream, _) = listener
+            .accept()
+            .await
+            .map_err(|e| format!("accept control: {e}"))?;
+        let router = Arc::clone(&router);
+        tokio::spawn(async move {
+            if let Err(err) = handle(stream, router).await {
+                eprintln!("ssr-proxy: control request failed: {err}");
             }
-        }
-    });
-    eprintln!("ssr-proxy: control API at http://127.0.0.1:{port}");
-    Ok(())
+        });
+    }
 }
 
-fn handle(mut stream: TcpStream, sender: Sender<ControlRequest>) {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-    let response = match read_request(&mut stream) {
-        Ok((method, path, body)) => match (method.as_str(), path.as_str()) {
-            ("POST", "/v1/test") => match parse_test_request(&body) {
-                Ok(request) => {
-                    let (respond, response) = std::sync::mpsc::sync_channel(1);
-                    if sender.send(ControlRequest::Test(request, respond)).is_err() {
-                        text_response(503, "{\"error\":\"scheduler is unavailable\"}")
-                    } else {
-                        match response.recv() {
-                            Ok((status, body)) => text_response(status, &body),
-                            Err(_) => text_response(503, "{\"error\":\"scheduler stopped\"}"),
-                        }
-                    }
-                }
-                Err(err) => text_response(400, &format!("{{\"error\":{}}}", json_quote(&err))),
-            },
-            ("GET", "/v1/stats") => {
-                let (respond, response) = std::sync::mpsc::sync_channel(1);
-                if sender.send(ControlRequest::Stats(respond)).is_err() {
-                    text_response(503, "{\"error\":\"scheduler is unavailable\"}")
-                } else {
-                    match response.recv() {
-                        Ok(body) => text_response(200, &body),
-                        Err(_) => text_response(503, "{\"error\":\"scheduler stopped\"}"),
-                    }
-                }
-            }
-            _ => text_response(404, "{\"error\":\"not found\"}"),
+async fn handle(mut stream: TcpStream, router: Arc<Router>) -> Result<(), String> {
+    let (method, path, body) = read_request(&mut stream).await?;
+    let (status, payload) = match (method.as_str(), path.as_str()) {
+        ("GET", "/v1/stats") => (200, stats(&router).await),
+        ("POST", "/v1/favorites") => match set_favorites(&router, &body).await {
+            Ok(value) => (200, value),
+            Err(err) => (400, json!({"error": err})),
         },
-        Err(err) => text_response(400, &format!("{{\"error\":{}}}", json_quote(&err))),
+        ("POST", "/v1/test") => match run_test(&router, &body).await {
+            Ok(value) => (200, value),
+            Err(err) => (400, json!({"error": err})),
+        },
+        ("POST", "/v1/clear") => match clear(&router, &body).await {
+            Ok(value) => (200, value),
+            Err(err) => (400, json!({"error": err})),
+        },
+        _ => (404, json!({"error": "not found"})),
     };
-    let _ = stream.write_all(response.as_bytes());
-}
-
-fn read_request(stream: &mut TcpStream) -> Result<(String, String, String), String> {
-    const MAX_REQUEST: usize = 64 * 1024;
-    let mut data = Vec::new();
-    let mut buffer = [0u8; 4096];
-    let header_end = loop {
-        if let Some(position) = data.windows(4).position(|part| part == b"\r\n\r\n") {
-            break position;
-        }
-        if data.len() >= MAX_REQUEST {
-            return Err("control request is too large".to_string());
-        }
-        let count = stream
-            .read(&mut buffer)
-            .map_err(|e| format!("read control request: {e}"))?;
-        if count == 0 {
-            return Err("truncated control request".to_string());
-        }
-        data.extend_from_slice(&buffer[..count]);
-    };
-    let headers = String::from_utf8_lossy(&data[..header_end]);
-    let mut lines = headers.split("\r\n");
-    let request_line = lines.next().unwrap_or("");
-    let mut parts = request_line.split_whitespace();
-    let method = parts.next().unwrap_or("").to_string();
-    let path = parts.next().unwrap_or("").to_string();
-    if parts.next() != Some("HTTP/1.1") {
-        return Err("control API requires HTTP/1.1".to_string());
-    }
-    let content_length = lines
-        .filter_map(|line| line.split_once(':'))
-        .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
-        .map(|(_, value)| value.trim().parse::<usize>())
-        .transpose()
-        .map_err(|_| "invalid Content-Length".to_string())?
-        .unwrap_or(0);
-    if content_length > MAX_REQUEST {
-        return Err("control request body is too large".to_string());
-    }
-    let body_start = header_end + 4;
-    while data.len() < body_start + content_length {
-        let count = stream
-            .read(&mut buffer)
-            .map_err(|e| format!("read control request body: {e}"))?;
-        if count == 0 {
-            return Err("truncated control request body".to_string());
-        }
-        data.extend_from_slice(&buffer[..count]);
-    }
-    let body = String::from_utf8(data[body_start..body_start + content_length].to_vec())
-        .map_err(|_| "control request body is not UTF-8".to_string())?;
-    Ok((method, path, body))
-}
-
-fn parse_test_request(body: &str) -> Result<TestRequest, String> {
-    let json = parse_json(body)?;
-    let object = json.object()?;
-    let mut targets = Vec::new();
-    let mut target_set = None;
-    if let Some(value) = object.get("targets") {
-        append_targets(value, &mut targets)?;
-    }
-    if let Some(value) = object.get("target_set") {
-        match value {
-            Json::String(name) => target_set = Some(name.clone()),
-            Json::Object(set) => {
-                if let Some(name) = set.get("name") {
-                    target_set = Some(name.string()?.to_string());
-                }
-                if let Some(values) = set.get("targets") {
-                    append_targets(values, &mut targets)?;
-                }
-            }
-            _ => return Err("target_set must be a string or an object".to_string()),
-        }
-    }
-    targets.sort();
-    targets.dedup();
-    if targets.len() > 16 {
-        return Err("at most 16 targets are allowed".to_string());
-    }
-    Ok(TestRequest {
-        targets,
-        target_set,
-    })
-}
-
-fn append_targets(value: &Json, targets: &mut Vec<String>) -> Result<(), String> {
-    for value in value.array()? {
-        let target = value.string()?.trim();
-        if target.is_empty() || target.chars().any(char::is_whitespace) {
-            return Err("targets must contain non-empty URLs or domains".to_string());
-        }
-        if target.contains("://")
-            && !target.starts_with("http://")
-            && !target.starts_with("https://")
-        {
-            return Err("only HTTP and HTTPS targets are supported".to_string());
-        }
-        let target = target_url(target);
-        if !target.starts_with("http://") && !target.starts_with("https://") {
-            return Err("only HTTP and HTTPS targets are supported".to_string());
-        }
-        targets.push(target);
-    }
-    Ok(())
-}
-
-fn text_response(status: u16, body: &str) -> String {
+    let text = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_string());
     let reason = match status {
         200 => "OK",
         400 => "Bad Request",
-        404 => "Not Found",
-        _ => "Service Unavailable",
+        _ => "Not Found",
     };
-    format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    )
+    let response = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
+        text.len()
+    );
+    stream
+        .write_all(response.as_bytes())
+        .await
+        .map_err(|e| format!("write control response: {e}"))?;
+    Ok(())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parses_targets_and_optional_set() {
-        let request = parse_test_request(
-            r#"{"targets":["example.com"],"target_set":{"name":"work","targets":["https://example.org/a"]}}"#,
-        )
-        .unwrap();
-        assert_eq!(request.target_set.as_deref(), Some("work"));
-        assert_eq!(
-            request.targets,
-            vec!["https://example.com/", "https://example.org/a"]
-        );
+async fn read_request(stream: &mut TcpStream) -> Result<(String, String, Vec<u8>), String> {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let header_end;
+    loop {
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            header_end = pos;
+            break;
+        }
+        if buf.len() > 64 * 1024 {
+            return Err("control header too large".to_string());
+        }
+        let n = stream
+            .read(&mut chunk)
+            .await
+            .map_err(|e| format!("read control request: {e}"))?;
+        if n == 0 {
+            return Err("control client closed early".to_string());
+        }
+        buf.extend_from_slice(&chunk[..n]);
     }
+    let head = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+    let mut lines = head.split("\r\n");
+    let first = lines.next().unwrap_or_default();
+    let mut parts = first.split_whitespace();
+    let method = parts.next().unwrap_or_default().to_string();
+    let path = parts
+        .next()
+        .unwrap_or_default()
+        .split('?')
+        .next()
+        .unwrap_or_default()
+        .to_string();
+    let mut content_length = 0usize;
+    for line in lines {
+        if let Some((name, value)) = line.split_once(':') {
+            if name.trim().eq_ignore_ascii_case("content-length") {
+                content_length = value.trim().parse().unwrap_or(0);
+            }
+        }
+    }
+    let mut body = buf[header_end + 4..].to_vec();
+    while body.len() < content_length {
+        let n = stream
+            .read(&mut chunk)
+            .await
+            .map_err(|e| format!("read control body: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        body.extend_from_slice(&chunk[..n]);
+    }
+    body.truncate(content_length);
+    Ok((method, path, body))
+}
 
-    #[test]
-    fn empty_targets_mean_connection_stats() {
-        let request = parse_test_request("{}").unwrap();
-        assert!(request.targets.is_empty());
+async fn stats(router: &Arc<Router>) -> Value {
+    let catalog = router.catalog();
+    let nodes: Vec<Value> = catalog
+        .nodes()
+        .iter()
+        .map(|pool| {
+            let info = pool.info();
+            json!({
+                "name": info.name,
+                "favorite": pool.is_favorite(),
+                "server": info.server,
+                "port": info.port,
+            })
+        })
+        .collect();
+    let routes: Vec<Value> = router
+        .snapshot()
+        .await
+        .into_iter()
+        .map(|(target, route)| {
+            let remaining = route
+                .expires_at
+                .saturating_duration_since(std::time::Instant::now());
+            json!({
+                "target": target,
+                "node": route.node_name,
+                "delay_ms": route.delay_ms,
+                "expires_in_seconds": remaining.as_secs(),
+            })
+        })
+        .collect();
+    json!({
+        "node_count": nodes.len(),
+        "favorite_count": nodes.iter().filter(|n| n["favorite"] == true).count(),
+        "nodes": nodes,
+        "routes": routes,
+    })
+}
+
+#[derive(Deserialize, Default)]
+struct FavoritesRequest {
+    #[serde(default)]
+    patterns: Option<Vec<String>>,
+    #[serde(default)]
+    nodes: Option<Vec<String>>,
+}
+
+async fn set_favorites(router: &Arc<Router>, body: &[u8]) -> Result<Value, String> {
+    let request: FavoritesRequest =
+        serde_json::from_slice(body).map_err(|e| format!("bad JSON: {e}"))?;
+    // Missing fields keep current values; empty arrays clear.
+    let (patterns, names) = match (request.patterns, request.nodes) {
+        (Some(patterns), Some(names)) => (patterns, names),
+        (Some(patterns), None) => (patterns, Vec::new()),
+        (None, Some(names)) => (router.catalog().favorite_patterns(), names),
+        (None, None) => (
+            router.catalog().favorite_patterns(),
+            router.catalog().favorite_names(),
+        ),
+    };
+    router
+        .catalog()
+        .set_favorites(patterns.clone(), names.clone())
+        .map_err(|e| e.to_string())?;
+    let favorites: Vec<String> = router
+        .catalog()
+        .favorites()
+        .iter()
+        .map(|pool| pool.info().name.clone())
+        .collect();
+    Ok(json!({
+        "patterns": patterns,
+        "nodes": names,
+        "favorites": favorites,
+    }))
+}
+
+#[derive(Deserialize, Default)]
+struct TestRequest {
+    #[serde(default)]
+    targets: Vec<String>,
+    #[serde(default)]
+    all_nodes: bool,
+    #[serde(default)]
+    timeout_ms: Option<u64>,
+}
+
+async fn run_test(router: &Arc<Router>, body: &[u8]) -> Result<Value, String> {
+    let request: TestRequest =
+        serde_json::from_slice(body).map_err(|e| format!("bad JSON: {e}"))?;
+    if request.targets.is_empty() {
+        return Err("targets is required".to_string());
+    }
+    if request.targets.len() > 8 {
+        return Err("at most 8 targets per test".to_string());
+    }
+    let timeout = request
+        .timeout_ms
+        .map(Duration::from_millis)
+        .unwrap_or(router.config().probe_timeout)
+        .clamp(Duration::from_millis(200), Duration::from_secs(30));
+    let mut dests = Vec::new();
+    for target in &request.targets {
+        let dest = parse_target(target)?;
+        dests.push(dest);
+    }
+    let nodes = if request.all_nodes {
+        router.catalog().nodes()
+    } else {
+        let favorites = router.catalog().favorites();
+        if favorites.is_empty() {
+            router.catalog().nodes()
+        } else {
+            favorites
+        }
+    };
+    let mut results = Vec::new();
+    for dest in &dests {
+        let mut rows = Vec::new();
+        for node in &nodes {
+            let name = node.info().name.clone();
+            let outcome = probe(node, dest, timeout).await;
+            rows.push(match outcome {
+                Ok(delay_ms) => ProbeResult {
+                    node_index: node.index(),
+                    node_name: name,
+                    ok: true,
+                    delay_ms: Some(delay_ms),
+                    error: None,
+                },
+                Err(error) => ProbeResult {
+                    node_index: node.index(),
+                    node_name: name,
+                    ok: false,
+                    delay_ms: None,
+                    error: Some(error),
+                },
+            });
+        }
+        let best = rows
+            .iter()
+            .filter(|r| r.ok)
+            .min_by_key(|r| (r.delay_ms.unwrap_or(u64::MAX), r.node_index));
+        let rows_json: Vec<Value> = rows
+            .iter()
+            .map(|r| {
+                json!({
+                    "node": r.node_name,
+                    "ok": r.ok,
+                    "delay_ms": r.delay_ms,
+                    "error": r.error,
+                })
+            })
+            .collect();
+        results.push(json!({
+            "target": dest.key(),
+            "best": best.map(|r| r.node_name.clone()),
+            "best_delay_ms": best.and_then(|r| r.delay_ms),
+            "nodes": rows_json,
+        }));
+    }
+    Ok(json!({"results": results}))
+}
+
+fn parse_target(target: &str) -> Result<Destination, String> {
+    let target = target.trim();
+    if target.is_empty() {
+        return Err("empty target".to_string());
+    }
+    if target.contains("://") {
+        Destination::parse(target, 443, Scheme::Https)
+    } else if target.contains(':') {
+        // host:port
+        Destination::parse(target, 443, Scheme::Https)
+    } else {
+        // bare domain or IP: HTTPS root request, matching the README.
+        Destination::parse(&format!("https://{target}/"), 443, Scheme::Https)
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct ClearRequest {
+    #[serde(default)]
+    target: Option<String>,
+}
+
+async fn clear(router: &Arc<Router>, body: &[u8]) -> Result<Value, String> {
+    let request: ClearRequest = if body.is_empty() {
+        ClearRequest::default()
+    } else {
+        serde_json::from_slice(body).map_err(|e| format!("bad JSON: {e}"))?
+    };
+    match request.target {
+        Some(target) => {
+            let key = parse_target(&target)?.key();
+            router.clear_route(&key).await;
+            Ok(json!({"cleared": key}))
+        }
+        None => {
+            let keys: Vec<String> = router
+                .snapshot()
+                .await
+                .into_iter()
+                .map(|(key, _)| key)
+                .collect();
+            for key in &keys {
+                router.clear_route(key).await;
+            }
+            Ok(json!({"cleared": keys}))
+        }
     }
 }
