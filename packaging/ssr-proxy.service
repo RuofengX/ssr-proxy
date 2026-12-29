@@ -1,0 +1,16 @@
+[Unit]
+Description=SSR subscription to local HTTP/SOCKS proxy (mihomo)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=%h/.config/ssr-proxy.env
+ExecStart=%h/.local/bin/ssr-proxy
+Restart=always
+RestartSec=3
+KillMode=control-group
+TimeoutStopSec=15
+
+[Install]
+WantedBy=default.target

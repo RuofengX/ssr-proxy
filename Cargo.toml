@@ -1,0 +1,13 @@
+[package]
+name = "ssr-proxy"
+version = "0.1.0"
+edition = "2021"
+description = "Turn an SSR subscription into a local HTTP/SOCKS proxy via mihomo"
+license = "MIT"
+
+[dependencies]
+
+[profile.release]
+opt-level = "z"
+lto = true
+strip = true
