@@ -101,32 +101,9 @@ pub async fn fetch_nodes(url: &str, excludes: &[String]) -> Result<Vec<SubNode>,
     Ok(nodes)
 }
 
-/// Fetch nodes and keep the last good result on disk. When the subscription
-/// endpoint is temporarily unreachable, fall back to the cached node list so
-/// the proxy still starts and serves with known-good nodes.
-pub async fn fetch_nodes_cached(
-    url: &str,
-    excludes: &[String],
-    data_dir: &Path,
-) -> Result<Vec<SubNode>, String> {
-    match fetch_nodes(url, excludes).await {
-        Ok(nodes) => {
-            save_node_cache(data_dir, &nodes);
-            Ok(nodes)
-        }
-        Err(err) => match load_node_cache(data_dir, excludes) {
-            Ok(nodes) => {
-                eprintln!(
-                    "ssr-proxy: subscription fetch failed ({err}); using cached {} nodes",
-                    nodes.len()
-                );
-                Ok(nodes)
-            }
-            Err(cache_err) => Err(format!("{err}; cached subscription unavailable: {cache_err}")),
-        },
-    }
-}
-
+/// Save the node list so the next start does not depend on the subscription
+/// endpoint being reachable. Written atomically (temp file + rename) so a crash
+/// mid-write cannot leave a corrupt cache behind.
 fn cache_path(data_dir: &Path) -> PathBuf {
     data_dir.join("subscription-nodes.json")
 }
@@ -166,6 +143,8 @@ pub fn save_node_cache(data_dir: &Path, nodes: &[SubNode]) {
     }
 }
 
+/// Load cached nodes with the same filters a fresh fetch applies: keyword
+/// exclusions and AnyTLS-only.
 pub fn load_node_cache(data_dir: &Path, excludes: &[String]) -> Result<Vec<SubNode>, String> {
     if data_dir.as_os_str().is_empty() {
         return Err("no data directory".to_string());
@@ -230,11 +209,25 @@ async fn fetch_once(url: &str) -> Result<HttpResponse, String> {
         Some(idx) => (&rest[..idx], &rest[idx..]),
         None => (rest, "/"),
     };
-    let host = hostport.rsplit_once(':').map(|(h, _)| h).unwrap_or(hostport);
-    let port: u16 = hostport
-        .rsplit_once(':')
-        .and_then(|(_, p)| p.parse().ok())
-        .unwrap_or(if https { 443 } else { 80 });
+    // Accept IPv6 literals: `[2001:db8::1]:443`. Connecting needs the bare
+    // address while the Host header keeps the brackets.
+    let (host, port): (&str, u16) = if let Some(after_bracket) = hostport.strip_prefix('[') {
+        let (addr, tail) = after_bracket
+            .split_once(']')
+            .ok_or_else(|| format!("bad subscription host {hostport}"))?;
+        let port = tail
+            .strip_prefix(':')
+            .and_then(|p| p.parse().ok())
+            .unwrap_or(if https { 443 } else { 80 });
+        (addr, port)
+    } else {
+        let host = hostport.rsplit_once(':').map(|(h, _)| h).unwrap_or(hostport);
+        let port = hostport
+            .rsplit_once(':')
+            .and_then(|(_, p)| p.parse().ok())
+            .unwrap_or(if https { 443 } else { 80 });
+        (host, port)
+    };
 
     let tcp = tokio::time::timeout(Duration::from_secs(15), TcpStream::connect((host, port)))
         .await
@@ -356,11 +349,14 @@ fn decode_chunked(mut input: &[u8]) -> Option<Vec<u8>> {
         if size == 0 {
             return Some(out);
         }
-        if input.len() < size + 2 {
+        // `size + 2` overflows for a hex size near usize::MAX; treat such a
+        // chunk as malformed rather than panicking on the wrapped arithmetic.
+        let chunk_end = size.checked_add(2)?;
+        if input.len() < chunk_end {
             return None;
         }
         out.extend_from_slice(&input[..size]);
-        input = &input[size + 2..];
+        input = &input[chunk_end..];
     }
 }
 
@@ -371,12 +367,21 @@ fn resolve_redirect(base: &str, location: &str) -> Result<String, String> {
     let (scheme, rest) = base
         .split_once("://")
         .ok_or_else(|| "bad base URL".to_string())?;
-    let hostpart = rest.split('/').next().unwrap_or(rest);
+    let authority = rest.split(['/', '?']).next().unwrap_or(rest);
     if location.starts_with('/') {
-        Ok(format!("{scheme}://{hostpart}{location}"))
-    } else {
-        Ok(format!("{scheme}://{hostpart}/{location}"))
+        return Ok(format!("{scheme}://{authority}{location}"));
     }
+    // Relative reference: resolve against the base path's directory, as RFC
+    // 3986 requires (`https://h/a/b` + `c` = `https://h/a/c`, not `https://h/c`).
+    let base_path = rest
+        .split_once('/')
+        .map(|(_, p)| p.split(['?', '#']).next().unwrap_or(p))
+        .unwrap_or("");
+    let dir = match base_path.rsplit_once('/') {
+        Some((dir, _)) => format!("/{dir}/"),
+        None => "/".to_string(),
+    };
+    Ok(format!("{scheme}://{authority}{dir}{location}"))
 }
 
 /// Subscription bodies are either a plain link list or a single base64 blob.
@@ -409,10 +414,14 @@ fn parse_ssr(line: &str) -> Result<SubNode, String> {
         .or_else(|| line.strip_prefix("ssr:"))
         .ok_or_else(|| "not an ssr link".to_string())?;
     let mut last_err = "ssr payload is not UTF-8".to_string();
-    for skip in 0..=4usize {
-        if skip >= payload.len() {
-            break;
-        }
+    // Skip up to four leading characters (some subscriptions wrap the base64
+    // payload). Iterate char boundaries: a byte offset into a multi-byte
+    // character would panic instead of rejecting the line.
+    for skip in payload
+        .char_indices()
+        .map(|(i, _)| i)
+        .take(5)
+    {
         let Ok(decoded) = b64_decode(&payload[skip..]) else {
             continue;
         };
@@ -492,11 +501,12 @@ fn parse_anytls(line: &str) -> Result<SubNode, String> {
     let payload = line
         .strip_prefix("anytls:")
         .ok_or_else(|| "not an anytls link".to_string())?;
-    let (main_raw, name_raw) = match payload.split_once('#') {
+    let (main, name_raw) = match payload.split_once('#') {
         Some((main, frag)) => (main, Some(frag)),
         None => (payload, None),
     };
-    let main = percent_decode(main_raw);
+    // Split the URI structure before percent-decoding: an encoded `?`, `&`, `@`
+    // or `#` in a password or SNI would otherwise be mistaken for a delimiter.
     let main = main.trim_start_matches('/');
     let (authority, query) = main.split_once('?').unwrap_or((main, ""));
     let (userinfo, hostport) = authority
@@ -509,18 +519,23 @@ fn parse_anytls(line: &str) -> Result<SubNode, String> {
         .trim()
         .parse()
         .map_err(|_| format!("invalid port {port_text:?}"))?;
-    let host = host.trim();
+    let host = percent_decode(host);
+    let host = host.trim().to_string();
+    let userinfo = percent_decode(userinfo);
     if host.is_empty() || userinfo.is_empty() {
         return Err("anytls link missing host or password".to_string());
     }
     let mut sni = None;
     let mut insecure = false;
+    // Split the query before percent-decoding: a value that decodes to `&`
+    // must not be mistaken for a parameter separator.
     for pair in query.split('&') {
         let Some((key, value)) = pair.split_once('=') else {
             continue;
         };
+        let key = percent_decode(key);
         let value = percent_decode(value);
-        match key {
+        match key.as_str() {
             "sni" if !value.is_empty() => sni = Some(value),
             "insecure" => insecure = value == "1" || value.eq_ignore_ascii_case("true"),
             _ => {}
@@ -533,9 +548,9 @@ fn parse_anytls(line: &str) -> Result<SubNode, String> {
         .to_string();
     Ok(SubNode {
         name,
-        server: host.to_string(),
+        server: host,
         port,
-        password: userinfo.to_string(),
+        password: userinfo,
         kind: NodeKind::Anytls { sni, insecure },
     })
 }
@@ -611,9 +626,13 @@ pub fn socks_addr_bytes(host: &str, port: u16) -> Vec<u8> {
             }
         }
     } else {
+        // DNS names cap at 255 bytes; a longer one cannot be encoded in a
+        // length-prefixed SOCKS address, so truncate the payload to match the
+        // length byte instead of emitting a malformed header.
+        let name = &host.as_bytes()[..host.len().min(255)];
         out.push(0x03);
-        out.push(host.len().min(255) as u8);
-        out.extend_from_slice(host.as_bytes());
+        out.push(name.len() as u8);
+        out.extend_from_slice(name);
     }
     out.extend_from_slice(&port.to_be_bytes());
     out
@@ -625,15 +644,17 @@ mod tests {
 
     #[test]
     fn parses_anytls_link() {
-        let line = "anytls://453438%3AyMHILKpDH7KJOgMx@api.meituan88.com:58527?sni=tos-nc2-slb1.bytecdn.uk&insecure=1#Lil%20%E4%BB%A5%E8%89%B2%E5%88%9701";
+        // Placeholder values only: never put a real subscription host,
+        // password or SNI into a test fixture. This repository is public.
+        let line = "anytls://4543%3Asecret-pw@node.example.test:58527?sni=edge.example.test&insecure=1#Lil%20%E4%BB%A5%E8%89%B2%E5%88%9701";
         let node = parse_anytls(line).unwrap();
         assert_eq!(node.name, "Lil 以色列01");
-        assert_eq!(node.server, "api.meituan88.com");
+        assert_eq!(node.server, "node.example.test");
         assert_eq!(node.port, 58527);
-        assert_eq!(node.password, "453438:yMHILKpDH7KJOgMx");
+        assert_eq!(node.password, "4543:secret-pw");
         match node.kind {
             NodeKind::Anytls { sni, insecure } => {
-                assert_eq!(sni.as_deref(), Some("tos-nc2-slb1.bytecdn.uk"));
+                assert_eq!(sni.as_deref(), Some("edge.example.test"));
                 assert!(insecure);
             }
             _ => panic!("expected anytls"),
@@ -675,6 +696,52 @@ mod tests {
         body.extend_from_slice(b"5\r\nhello\r\n0\r\n\r\n");
         assert_eq!(decode_chunked(&body).unwrap(), b"hello");
         assert!(decode_chunked(b"5\r\nhel").is_none());
+        // A chunk size near usize::MAX must be rejected, not overflow a slice.
+        assert!(decode_chunked(b"ffffffffffffffff\r\nAAAA\r\n0\r\n\r\n").is_none());
+    }
+
+    #[test]
+    fn rejects_non_ascii_ssr_payload_without_panicking() {
+        // Multi-byte character in the payload used to make the byte-skip loop
+        // slice inside a char and panic.
+        assert!(parse_ssr("ssr://éAAAAA").is_err());
+        assert!(parse_ssr("ssr://你好").is_err());
+    }
+
+    #[test]
+    fn encodes_long_hostname_with_matching_length() {
+        let host = "a".repeat(300);
+        let bytes = socks_addr_bytes(&host, 80);
+        // type + one length byte + payload + two port bytes
+        assert_eq!(bytes.len(), 1 + 1 + 255 + 2);
+        assert_eq!(bytes[1], 255);
+    }
+
+    #[test]
+    fn percent_decodes_password_and_sni_without_breaking_delimiters() {
+        // `%40`, `%3F` and `%26` inside a password must survive as data.
+        let line = "anytls://p%40ss%3Fw%26d@host.test:443?sni=a%26b.test&insecure=true#N";
+        let node = parse_anytls(line).unwrap();
+        assert_eq!(node.password, "p@ss?w&d");
+        match node.kind {
+            NodeKind::Anytls { sni, insecure } => {
+                assert_eq!(sni.as_deref(), Some("a&b.test"));
+                assert!(insecure);
+            }
+            _ => panic!("expected anytls"),
+        }
+    }
+
+    #[test]
+    fn resolves_relative_redirect_against_base_directory() {
+        assert_eq!(
+            resolve_redirect("https://h.test/a/b?x=1", "c").unwrap(),
+            "https://h.test/a/c"
+        );
+        assert_eq!(
+            resolve_redirect("https://h.test/a/b", "/c").unwrap(),
+            "https://h.test/c"
+        );
     }
 
     fn b64_encode(bytes: &[u8]) -> String {

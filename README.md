@@ -52,7 +52,17 @@ NODE_HOSTS=api.example.com=203.0.113.7
 新节点加入、消失节点移除，不中断正在使用的连接。`0` 关闭刷新。
 
 每次成功拉取都会写入节点缓存 `DATA_DIR/subscription-nodes.json`（600）。
-订阅端点临时不可用时，启动会回退到这份缓存。
+订阅端点临时不可用时，启动会回退到这份缓存，并立刻在后台重新拉取一次。
+刷新失败后最多 60 秒重试一次，直到成功再恢复 `REFRESH_MINUTES` 间隔。
+
+### 连接与文件描述符
+
+单个请求结束后，另一方向最多再转发 5 秒（`HALF_CLOSE_IDLE`）就关闭，
+所以客户端断开后不会留下长期占用的 CLOSE-WAIT 连接。
+
+进程同时处理的客户端连接数上限为 `MAX_CONNECTIONS`（默认 1024），超出的连接排队等待，
+不会出现 accept 失败。程序启动时会把文件描述符软上限提到硬上限，
+服务单元另外设置了 `LimitNOFILE=65536`。
 
 ## 控制 API
 
@@ -114,6 +124,7 @@ curl -s http://127.0.0.1:7893/v1/clear -d '{"target":"www.google.com:443"}'
 | `PROBE_TIMEOUT_MS` | `3000` | 单节点探测超时 |
 | `CONNECT_TIMEOUT_MS` | `5000` | 节点连接 / TLS / 建流超时 |
 | `PROBE_CONCURRENCY` | `16` | 最多并发探测数 |
+| `MAX_CONNECTIONS` | `1024` | 同时处理的客户端连接上限 |
 | `FAIL_COOLDOWN_SECONDS` | `30` | 失败节点冷却时间 |
 | `SESSION_MAX_STREAMS` | `32` | 单会话最多流数 |
 | `SESSION_MAX_AGE_SECONDS` | `1800` | 会话最长寿命 |

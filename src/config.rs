@@ -18,6 +18,7 @@ pub struct Config {
     pub probe_timeout: Duration,
     pub connect_timeout: Duration,
     pub probe_concurrency: usize,
+    pub max_connections: usize,
     pub session_max_streams: usize,
     pub session_max_age: Duration,
     pub fail_cooldown: Duration,
@@ -68,6 +69,10 @@ impl Config {
             probe_timeout: Duration::from_millis(env_u64("PROBE_TIMEOUT_MS", 3000).clamp(200, 30000)),
             connect_timeout: Duration::from_millis(env_u64("CONNECT_TIMEOUT_MS", 5000).clamp(200, 60000)),
             probe_concurrency: env_u64("PROBE_CONCURRENCY", 16).clamp(1, 64) as usize,
+            // One permit per accepted client connection: with this bound the
+            // process cannot run out of file descriptors no matter how many
+            // sockets the clients leave half-closed.
+            max_connections: env_u64("MAX_CONNECTIONS", 1024).clamp(16, 65536) as usize,
             session_max_streams: env_u64("SESSION_MAX_STREAMS", 32).clamp(1, 512) as usize,
             session_max_age: Duration::from_secs(env_u64("SESSION_MAX_AGE_SECONDS", 1800).clamp(10, 86400)),
             fail_cooldown: Duration::from_secs(env_u64("FAIL_COOLDOWN_SECONDS", 30).max(1)),
@@ -93,6 +98,7 @@ pub fn test_config() -> Config {
         probe_timeout: Duration::from_secs(3),
         connect_timeout: Duration::from_secs(5),
         probe_concurrency: 4,
+        max_connections: 64,
         session_max_streams: 4,
         session_max_age: Duration::from_secs(60),
         fail_cooldown: Duration::from_secs(30),

@@ -93,18 +93,6 @@ impl NodePool {
         *self.failed_until.lock().unwrap_or_else(|e| e.into_inner()) = Some(until);
     }
 
-    /// Drop every pooled session (used when the node misbehaves on a live
-    /// stream) so the next attempt dials fresh TCP/TLS.
-    pub async fn drop_sessions(&self) {
-        let sessions: Vec<Arc<Session>> = {
-            let mut guard = self.sessions.lock().await;
-            guard.drain(..).collect()
-        };
-        for session in sessions {
-            let _ = session.shutdown().await;
-        }
-    }
-
     pub fn clear_failed(&self) {
         *self.failed_until.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
@@ -159,10 +147,17 @@ impl NodePool {
                 return Err(err);
             }
         };
-        let stream = session.open_stream().await.map_err(|e| {
-            self.mark_failed();
-            format!("node {} open stream: {e}", self.info.name)
-        })?;
+        let stream = match session.open_stream().await {
+            Ok(stream) => stream,
+            Err(e) => {
+                // The session's receive task holds its own Arc, so dropping the
+                // handle here would leave the TCP/TLS connection open until the
+                // peer hangs up. Shut it down explicitly.
+                let _ = session.shutdown().await;
+                self.mark_failed();
+                return Err(format!("node {} open stream: {e}", self.info.name));
+            }
+        };
         let mut guard = self.sessions.lock().await;
         guard.retain(|s| !s.is_closed());
         guard.push(Arc::clone(&session));
@@ -345,7 +340,14 @@ impl Catalog {
             let favorite = is_favorite(&info.name, &compiled, &names);
             if let Some(existing) = previous.iter().find(|pool| {
                 let old = pool.info();
-                old.server == info.server && old.port == info.port && old.password == info.password
+                // Everything that shapes the TLS/AnyTLS connection is identity:
+                // a rotated SNI or insecure flag needs a fresh session, and the
+                // pool's `info` is immutable.
+                old.server == info.server
+                    && old.port == info.port
+                    && old.password == info.password
+                    && old.sni == info.sni
+                    && old.insecure == info.insecure
             }) {
                 existing.set_favorite(favorite);
                 next.push(Arc::clone(existing));

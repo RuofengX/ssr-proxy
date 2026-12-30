@@ -24,10 +24,14 @@ pub async fn serve(port: u16, router: Arc<Router>) -> Result<(), String> {
         .map_err(|e| format!("bind control {addr}: {e}"))?;
     eprintln!("ssr-proxy: control API at http://{addr}");
     loop {
-        let (stream, _) = listener
-            .accept()
-            .await
-            .map_err(|e| format!("accept control: {e}"))?;
+        let (stream, _) = match listener.accept().await {
+            Ok(accepted) => accepted,
+            Err(err) => {
+                eprintln!("ssr-proxy: accept control failed: {err}");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            }
+        };
         let router = Arc::clone(&router);
         tokio::spawn(async move {
             if let Err(err) = handle(stream, router).await {
@@ -36,6 +40,12 @@ pub async fn serve(port: u16, router: Arc<Router>) -> Result<(), String> {
         });
     }
 }
+
+/// Reads and writes on a control connection must not wait forever: a local
+/// client that opens a socket and never sends leaves the task and its fd alive.
+const IO_TIMEOUT: Duration = Duration::from_secs(10);
+/// Largest request body accepted by the control API.
+const MAX_BODY: usize = 1024 * 1024;
 
 async fn handle(mut stream: TcpStream, router: Arc<Router>) -> Result<(), String> {
     let (method, path, body) = read_request(&mut stream).await?;
@@ -65,9 +75,9 @@ async fn handle(mut stream: TcpStream, router: Arc<Router>) -> Result<(), String
         "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
         text.len()
     );
-    stream
-        .write_all(response.as_bytes())
+    tokio::time::timeout(IO_TIMEOUT, stream.write_all(response.as_bytes()))
         .await
+        .map_err(|_| "write control response timeout".to_string())?
         .map_err(|e| format!("write control response: {e}"))?;
     Ok(())
 }
@@ -84,9 +94,9 @@ async fn read_request(stream: &mut TcpStream) -> Result<(String, String, Vec<u8>
         if buf.len() > 64 * 1024 {
             return Err("control header too large".to_string());
         }
-        let n = stream
-            .read(&mut chunk)
+        let n = tokio::time::timeout(IO_TIMEOUT, stream.read(&mut chunk))
             .await
+            .map_err(|_| "read control request timeout".to_string())?
             .map_err(|e| format!("read control request: {e}"))?;
         if n == 0 {
             return Err("control client closed early".to_string());
@@ -113,11 +123,14 @@ async fn read_request(stream: &mut TcpStream) -> Result<(String, String, Vec<u8>
             }
         }
     }
+    if content_length > MAX_BODY {
+        return Err(format!("control body too large: {content_length} > {MAX_BODY}"));
+    }
     let mut body = buf[header_end + 4..].to_vec();
     while body.len() < content_length {
-        let n = stream
-            .read(&mut chunk)
+        let n = tokio::time::timeout(IO_TIMEOUT, stream.read(&mut chunk))
             .await
+            .map_err(|_| "read control body timeout".to_string())?
             .map_err(|e| format!("read control body: {e}"))?;
         if n == 0 {
             break;

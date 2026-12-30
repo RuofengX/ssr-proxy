@@ -61,14 +61,21 @@ def make_cert(tmpdir):
 
 
 class MockNode:
-    """Minimal AnyTLS server that answers HTTP probes itself."""
+    """Minimal AnyTLS server that answers HTTP probes itself.
 
-    def __init__(self, port, password, cert, key, name, ok=True):
+    With `hold=True` the node answers like a keep-alive HTTP server and then
+    keeps the stream open without ever sending FIN — the behaviour that used to
+    pin a relayed connection (and its descriptor) in CLOSE-WAIT forever.
+    """
+
+    def __init__(self, port, password, cert, key, name, ok=True, hold=False):
         self.port = port
         self.password = password
         self.name = name
         self.ok = ok
+        self.hold = hold
         self.hits = 0
+        self.fins = 0
         self.lock = threading.Lock()
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         ctx.load_cert_chain(str(cert), str(key))
@@ -76,14 +83,18 @@ class MockNode:
         self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self.sock.bind(("127.0.0.1", port))
         self.sock.listen(16)
+        self.sock.settimeout(0.2)
         self.ctx = ctx
+        self.closing = False
         self.thread = threading.Thread(target=self.serve, daemon=True)
         self.thread.start()
 
     def serve(self):
-        while True:
+        while not self.closing:
             try:
                 raw, _ = self.sock.accept()
+            except socket.timeout:
+                continue
             except OSError:
                 return
             threading.Thread(target=self.handle, args=(raw,), daemon=True).start()
@@ -127,6 +138,8 @@ class MockNode:
                     streams[sid] = {"dest": None, "requested": False}
                     continue
                 if cmd == CMD_FIN:
+                    with self.lock:
+                        self.fins += 1
                     streams.pop(sid, None)
                     continue
                 if cmd == CMD_PSH:
@@ -152,13 +165,19 @@ class MockNode:
                         conn.sendall(frame(CMD_FIN, sid))
                         continue
                     body = b"ok"
-                    response = (
-                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n" + body
-                    )
+                    if self.hold:
+                        response = (
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\n" + body
+                        )
+                    else:
+                        response = (
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n" + body
+                        )
                     conn.sendall(frame(CMD_PSH, sid, response[:64]))
                     if len(response) > 64:
                         conn.sendall(frame(CMD_PSH, sid, response[64:]))
-                    conn.sendall(frame(CMD_FIN, sid))
+                    if not self.hold:
+                        conn.sendall(frame(CMD_FIN, sid))
         except Exception:
             pass
         finally:
@@ -168,6 +187,8 @@ class MockNode:
                 pass
 
     def close(self):
+        self.closing = True
+        self.thread.join(timeout=2)
         try:
             self.sock.close()
         except OSError:
@@ -231,6 +252,69 @@ def http_via_socks(port, host="example.test"):
         s.close()
 
 
+def close_wait_on_port(port):
+    """Number of TCP sockets in CLOSE-WAIT whose local port is `port`.
+
+    Reading the kernel table directly avoids needing `ss` or elevated rights.
+    Returns None when the table is not readable (non-Linux).
+    """
+    total = 0
+    seen = False
+    for path in ("/proc/net/tcp", "/proc/net/tcp6"):
+        try:
+            with open(path) as handle:
+                lines = handle.read().splitlines()[1:]
+        except OSError:
+            continue
+        seen = True
+        for line in lines:
+            fields = line.split()
+            if len(fields) < 4 or fields[3] != "08":
+                continue
+            if int(fields[1].split(":")[1], 16) == port:
+                total += 1
+    return total if seen else None
+
+
+def close_wait_after_request(port, host, keep_open=0.0):
+    """Send one SOCKS request, read the reply, close the client socket, and
+    report how many CLOSE-WAIT sockets remain on the proxy port after `wait`."""
+    s = socket.create_connection(("127.0.0.1", port), timeout=20)
+    try:
+        s.sendall(b"\x05\x01\x00")
+        assert s.recv(2) == b"\x05\x00"
+        name = host.encode()
+        s.sendall(b"\x05\x01\x00\x03" + bytes([len(name)]) + name + struct.pack(">H", 80))
+        assert s.recv(10)[:2] == b"\x05\x00"
+        s.sendall(
+            f"GET / HTTP/1.1\r\nHost: {host}\r\nConnection: keep-alive\r\n\r\n".encode()
+        )
+        data = b""
+        while b"ok" not in data and len(data) < 4096:
+            chunk = s.recv(4096)
+            if not chunk:
+                break
+            data += chunk
+        if keep_open:
+            time.sleep(keep_open)
+        return data
+    finally:
+        s.close()
+
+
+def raw_http_request(port, payload, timeout=5):
+    """Send raw bytes to the proxy port and return whatever it answers."""
+    s = socket.create_connection(("127.0.0.1", port), timeout=timeout)
+    try:
+        s.sendall(payload)
+        try:
+            return s.recv(4096)
+        except OSError:
+            return b""
+    finally:
+        s.close()
+
+
 def control(port, method, path, body=None):
     import urllib.request
     req = urllib.request.Request(
@@ -244,6 +328,128 @@ def control(port, method, path, body=None):
             return resp.status, json.loads(resp.read())
     except urllib.error.HTTPError as err:
         return err.code, json.loads(err.read())
+
+
+def start_proxy(binary, env_overrides, tmp, name):
+    """Start an extra ssr-proxy instance and wait for its ports."""
+    env = os.environ.copy()
+    env.update(env_overrides)
+    log_path = tmp / f"{name}.log"
+    proc = subprocess.Popen(
+        [str(binary)], env=env, stdout=log_path.open("w"), stderr=subprocess.STDOUT
+    )
+    return proc, log_path
+
+
+def stop_proxy(proc):
+    proc.send_signal(signal.SIGTERM)
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+
+
+def run_relay_checks(check, binary, cert, key, password, tmp):
+    """Behaviour checks for the descriptor-leak fix and the cached start.
+
+    Uses its own ports so it does not interfere with the routing checks above.
+    """
+    hold_node = MockNode(18095, password, cert, key, "Large hold", hold=True)
+    sub_port = 18082
+    proxy_port = 17910
+    subs = start_subscription_server(
+        sub_port, anytls_link("Large hold", 18095, password)
+    )
+    proc, log_path = start_proxy(
+        binary,
+        {
+            "SUB_URL": f"http://127.0.0.1:{sub_port}/sub",
+            "PROXY_PORT": str(proxy_port),
+            "CONTROL_PORT": "0",
+            "DATA_DIR": str(tmp / "relay-data"),
+            "FAVORITE_PATTERNS": "^Large",
+            "ROUTE_TTL_SECONDS": "2",
+            "PROBE_TIMEOUT_MS": "1500",
+            "CONNECT_TIMEOUT_MS": "2000",
+            "FAIL_COOLDOWN_SECONDS": "1",
+            "REFRESH_MINUTES": "0",
+        },
+        tmp,
+        "relay",
+    )
+    try:
+        check("relay proxy binds", wait_port(proxy_port), log_path.read_text())
+        data = close_wait_after_request(proxy_port, "hold.test")
+        check("hold node answers", b"200 OK" in data, repr(data[:80]))
+
+        # The node keeps the stream open forever. The client is gone, so the
+        # proxy must release the socket on its own within HALF_CLOSE_IDLE (5s)
+        # rather than holding a CLOSE-WAIT descriptor until the node hangs up.
+        deadline = time.time() + 12
+        while time.time() < deadline and (close_wait_on_port(proxy_port) or 0) > 0:
+            time.sleep(0.25)
+        remaining = close_wait_on_port(proxy_port)
+        check(
+            "client disconnect frees proxy socket",
+            remaining == 0 or remaining is None,
+            f"CLOSE-WAIT on {proxy_port}: {remaining}",
+        )
+    finally:
+        stop_proxy(proc)
+        hold_node.close()
+        subs.shutdown()
+
+    # Cached start: the subscription endpoint is unreachable, but the on-disk
+    # node list lets the proxy serve immediately. Its own node/port because
+    # the hold node above is closed by then.
+    cached_port = 18096
+    cached_node = MockNode(cached_port, password, cert, key, "Large cached", hold=True)
+    cached_dir = tmp / "cached-data"
+    cached_dir.mkdir(parents=True, exist_ok=True)
+    (cached_dir / "subscription-nodes.json").write_text(
+        json.dumps(
+            [
+                {
+                    "name": "Large cached",
+                    "server": "127.0.0.1",
+                    "port": cached_port,
+                    "password": password,
+                    "kind": {"Anytls": {"sni": "node.test", "insecure": True}},
+                }
+            ]
+        )
+    )
+    proxy_port = 17911
+    proc, log_path = start_proxy(
+        binary,
+        {
+            "SUB_URL": "http://127.0.0.1:1/sub",  # nothing listens here
+            "PROXY_PORT": str(proxy_port),
+            "CONTROL_PORT": "0",
+            "DATA_DIR": str(cached_dir),
+            "FAVORITE_PATTERNS": "^Large",
+            "ROUTE_TTL_SECONDS": "2",
+            "PROBE_TIMEOUT_MS": "1500",
+            "CONNECT_TIMEOUT_MS": "2000",
+            "FAIL_COOLDOWN_SECONDS": "1",
+            "REFRESH_MINUTES": "1",
+        },
+        tmp,
+        "cached",
+    )
+    try:
+        check("cached proxy binds without subscription", wait_port(proxy_port), log_path.read_text())
+        line = http_via_socks(proxy_port, "cache.test")
+        check("cached proxy serves immediately", "200 OK" in line, line)
+        check(
+            "cached start logged",
+            "using cached subscription" in log_path.read_text(),
+            log_path.read_text()[:400],
+        )
+        check("cached proxy stays alive after refresh failure", proc.poll() is None)
+    finally:
+        stop_proxy(proc)
+        cached_node.close()
 
 
 def main():
@@ -399,6 +605,19 @@ def main():
         # 9. invalid favourite regex is rejected.
         status, err = control(control_port, "POST", "/v1/favorites", {"patterns": ["["]})
         check("bad regex rejected", status == 400, str(status))
+
+        # 10. malformed client requests must not kill the connection task with a
+        #     panic (invalid UTF-8 used to slice inside a multi-byte char).
+        raw_http_request(proxy_port, b"GET /" + b"\xff" * 64 + b" HTTP/1.1\r\nHost: example.com\r\n\r\n")
+        raw_http_request(proxy_port, b"GET http://example.com/ HTTP/1.1\r\nX-Bin: \xff\xfe\r\n\r\n")
+        check("proxy survives malformed request", proc.poll() is None)
+        check(
+            "no panic in log",
+            "panicked" not in log_file.read_text(),
+            log_file.read_text()[-300:],
+        )
+
+        run_relay_checks(check, BINARY, cert, key, password, tmp)
     except Exception as exc:
         print("EXCEPTION:", exc)
         print((tmp / "ssr-proxy.log").read_text() if (tmp / "ssr-proxy.log").exists() else "")

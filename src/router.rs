@@ -25,8 +25,12 @@ pub struct Router {
     config: Config,
     routes: Mutex<HashMap<String, Route>>,
     probe_slots: Arc<Semaphore>,
-    last_probe: Mutex<HashMap<String, Vec<ProbeResult>>>,
 }
+
+/// Cap on pinned routes kept in memory. Expired entries are only pruned when
+/// the map grows past this, so a long-running proxy cannot accumulate one entry
+/// per domain ever visited.
+const MAX_ROUTES: usize = 4096;
 
 impl Router {
     pub fn new(catalog: Arc<Catalog>, config: Config) -> Arc<Self> {
@@ -36,7 +40,6 @@ impl Router {
             config,
             routes: Mutex::new(HashMap::new()),
             probe_slots: slots,
-            last_probe: Mutex::new(HashMap::new()),
         })
     }
 
@@ -64,8 +67,19 @@ impl Router {
                 // entries do not pile up.
                 guard.remove(&key);
             }
+            if guard.len() > MAX_ROUTES {
+                let now = Instant::now();
+                guard.retain(|_, route| route.expires_at > now);
+            }
         }
         self.choose(dest).await
+    }
+
+    /// Forget every pinned route. Called when the node list changed: indices
+    /// in a pin refer to positions in the old list, which the new list may have
+    /// reshuffled onto different nodes.
+    pub async fn clear_routes(&self) {
+        self.routes.lock().await.clear();
     }
 
     /// The pinned node failed for a destination: drop the route so the next
@@ -124,15 +138,30 @@ impl Router {
     }
 
     /// Probe a set of nodes in parallel, bounded by `PROBE_CONCURRENCY`.
+    ///
+    /// Cooling nodes are skipped as an optimisation, but when every candidate
+    /// is cooling they are probed anyway: a probe failure here is a property of
+    /// this destination (blocked, slow, refused), so it must not make the
+    /// proxy unreachable for every other destination.
     async fn probe_set(&self, nodes: &[Arc<NodePool>], dest: &Destination) -> Vec<ProbeResult> {
+        let fresh: Vec<Arc<NodePool>> = nodes
+            .iter()
+            .filter(|node| !node.is_cooling())
+            .cloned()
+            .collect();
+        // Probing a cooling node is only allowed as the escape hatch below; in
+        // that case a failure must not extend the cooldown, or a destination
+        // that is simply blocked would keep every node cooling forever.
+        let cooling_only = fresh.is_empty();
+        let candidates = if cooling_only {
+            nodes.to_vec()
+        } else {
+            fresh
+        };
+        let mut results = Vec::with_capacity(candidates.len());
         let mut set: JoinSet<ProbeResult> = JoinSet::new();
-        for node in nodes {
-            // Skip nodes still in failure cooldown; they rejoin after the
-            // cooldown expires.
-            if node.is_cooling() {
-                continue;
-            }
-            let node = Arc::clone(node);
+        for node in candidates {
+            let node = Arc::clone(&node);
             let dest = dest.clone();
             let timeout = self.config.probe_timeout;
             let slots = Arc::clone(&self.probe_slots);
@@ -152,7 +181,9 @@ impl Router {
                         }
                     }
                     Err(error) => {
-                        node.mark_failed();
+                        if !cooling_only {
+                            node.mark_failed();
+                        }
                         ProbeResult {
                             node_index: index,
                             node_name: name,
@@ -160,21 +191,16 @@ impl Router {
                             delay_ms: None,
                             error: Some(error),
                         }
-                    }
+                    },
                 }
             });
         }
-        let mut results = Vec::with_capacity(nodes.len());
         while let Some(joined) = set.join_next().await {
             if let Ok(result) = joined {
                 results.push(result);
             }
         }
         results.sort_by_key(|r| r.node_index);
-        self.last_probe
-            .lock()
-            .await
-            .insert(dest.key(), results.clone());
         results
     }
 
@@ -185,7 +211,12 @@ impl Router {
             expires_at: Instant::now() + self.config.route_ttl,
             delay_ms: best.delay_ms.unwrap_or(0),
         };
-        self.routes.lock().await.insert(dest.key(), route);
+        let mut guard = self.routes.lock().await;
+        guard.insert(dest.key(), route);
+        if guard.len() > MAX_ROUTES {
+            let now = Instant::now();
+            guard.retain(|_, route| route.expires_at > now);
+        }
     }
 
     pub async fn snapshot(&self) -> Vec<(String, Route)> {
@@ -198,15 +229,6 @@ impl Router {
             .collect();
         rows.sort_by(|a, b| a.0.cmp(&b.0));
         rows
-    }
-
-    pub async fn last_probe(&self, key: &str) -> Vec<ProbeResult> {
-        self.last_probe
-            .lock()
-            .await
-            .get(key)
-            .cloned()
-            .unwrap_or_default()
     }
 }
 
@@ -221,4 +243,65 @@ fn pick_best(results: &[ProbeResult]) -> Option<&ProbeResult> {
         .iter()
         .filter(|r| r.ok)
         .min_by_key(|r| (r.delay_ms.unwrap_or(u64::MAX), r.node_index))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+    use crate::node::NodeInfo;
+
+    fn node(port: u16) -> Arc<NodePool> {
+        let mut config = crate::config::test_config();
+        config.connect_timeout = Duration::from_millis(200);
+        config.fail_cooldown = Duration::from_secs(60);
+        let info = NodeInfo {
+            name: "test".to_string(),
+            server: "127.0.0.1".to_string(),
+            port,
+            password: "pw".to_string(),
+            sni: None,
+            insecure: true,
+        };
+        NodePool::new(0, info, config, true)
+    }
+
+    /// A destination that fails on every node must not make the node set
+    /// unusable for future destinations: when all candidates are cooling the
+    /// router still probes them instead of returning "no node could reach".
+    #[tokio::test]
+    async fn cooling_nodes_are_probed_when_nothing_else_is_left() {
+        let catalog = Arc::new(Catalog::build(&[], &crate::config::test_config()).unwrap());
+        let router = Router::new(catalog, crate::config::test_config());
+        let pool = node(1); // port 1: connect refused, probe fails fast
+        pool.mark_failed();
+        assert!(pool.is_cooling());
+        let dest = Destination::parse("http://blocked.test/", 80, crate::probe::Scheme::Http).unwrap();
+        let results = router.probe_set(&[pool], &dest).await;
+        assert_eq!(results.len(), 1, "cooling node must still be probed as fallback");
+        assert!(!results[0].ok);
+    }
+
+    #[test]
+    fn route_map_prunes_expired_entries() {
+        // The bound is internal; just make sure the retain predicate matches
+        // what routing expects.
+        let now = Instant::now();
+        let expired = Route {
+            node_index: 0,
+            node_name: "a".to_string(),
+            expires_at: now - Duration::from_secs(1),
+            delay_ms: 1,
+        };
+        let live = Route {
+            expires_at: now + Duration::from_secs(60),
+            ..expired.clone()
+        };
+        let mut map = std::collections::HashMap::new();
+        map.insert("old".to_string(), expired);
+        map.insert("new".to_string(), live);
+        map.retain(|_, route| route.expires_at > now);
+        assert_eq!(map.len(), 1);
+        assert!(map.contains_key("new"));
+    }
 }

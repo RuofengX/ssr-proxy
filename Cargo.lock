@@ -493,6 +493,7 @@ name = "ssr-proxy"
 version = "0.2.0"
 dependencies = [
  "anytls",
+ "libc",
  "regex",
  "rustls",
  "serde",
