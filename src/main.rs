@@ -17,7 +17,22 @@ async fn main() {
 
 async fn run() -> Result<(), String> {
     let config = Config::from_env()?;
-    let sub_nodes = subscription::fetch_nodes(&config.sub_url, &config.exclude_keywords).await?;
+    // Start immediately from the cached node list when it exists; refresh the
+    // subscription in the background. Without a cache, fetch once up front.
+    let (sub_nodes, from_cache) =
+        match subscription::load_node_cache(&config.data_dir, &config.exclude_keywords) {
+            Ok(nodes) => {
+                eprintln!("ssr-proxy: using cached subscription, {} nodes", nodes.len());
+                (nodes, true)
+            }
+            Err(cache_err) => {
+                let nodes = subscription::fetch_nodes(&config.sub_url, &config.exclude_keywords)
+                    .await
+                    .map_err(|err| format!("{err}; cached subscription unavailable: {cache_err}"))?;
+                subscription::save_node_cache(&config.data_dir, &nodes);
+                (nodes, false)
+            }
+        };
     let catalog = Arc::new(Catalog::build(&sub_nodes, &config)?);
     eprintln!(
         "ssr-proxy: {} nodes, {} favourites",
@@ -49,21 +64,30 @@ async fn run() -> Result<(), String> {
         let sub_url = config.sub_url.clone();
         let excludes = config.exclude_keywords.clone();
         let base = config.clone();
+        let data_dir = config.data_dir.clone();
         tokio::spawn(async move {
-            let mut ticker = tokio::time::interval(interval);
-            ticker.tick().await;
+            if !from_cache {
+                tokio::time::sleep(interval).await;
+            }
             loop {
-                ticker.tick().await;
-                match subscription::fetch_nodes(&sub_url, &excludes).await {
-                    Ok(nodes) => match router.catalog().replace_nodes(&nodes, &base) {
-                        Ok(()) => eprintln!(
-                            "ssr-proxy: subscription refreshed, {} nodes",
-                            router.catalog().nodes().len()
-                        ),
-                        Err(err) => eprintln!("ssr-proxy: subscription refresh rejected: {err}"),
-                    },
-                    Err(err) => eprintln!("ssr-proxy: subscription refresh failed: {err}"),
-                }
+                let next = match subscription::fetch_nodes(&sub_url, &excludes).await {
+                    Ok(nodes) => {
+                        subscription::save_node_cache(&data_dir, &nodes);
+                        match router.catalog().replace_nodes(&nodes, &base) {
+                            Ok(()) => eprintln!(
+                                "ssr-proxy: subscription refreshed, {} nodes",
+                                router.catalog().nodes().len()
+                            ),
+                            Err(err) => eprintln!("ssr-proxy: subscription refresh rejected: {err}"),
+                        }
+                        interval
+                    }
+                    Err(err) => {
+                        eprintln!("ssr-proxy: subscription refresh failed: {err}");
+                        interval.min(std::time::Duration::from_secs(60))
+                    }
+                };
+                tokio::time::sleep(next).await;
             }
         });
     }

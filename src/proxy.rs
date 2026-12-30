@@ -6,7 +6,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
 use crate::probe::Destination;
@@ -14,6 +14,7 @@ use crate::router::Router;
 
 const NODE_ATTEMPTS: usize = 3;
 const FIRST_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+const HALF_CLOSE_IDLE: Duration = Duration::from_secs(5);
 
 pub async fn serve(listener: TcpListener, router: Arc<Router>) {
     loop {
@@ -57,18 +58,22 @@ struct ClientRequest {
 
 async fn handle_client(mut stream: TcpStream, router: Arc<Router>) -> Result<(), String> {
     let mut first = [0u8; 1];
-    if stream
-        .read_exact(&mut first)
-        .await
-        .map_err(|e| format!("read protocol byte: {e}"))?
-        == 0
-    {
-        return Ok(());
+    match tokio::time::timeout(FIRST_REQUEST_TIMEOUT, stream.read_exact(&mut first)).await {
+        Ok(Ok(_)) => {}
+        Ok(Err(e)) => return Err(format!("read protocol byte: {e}")),
+        Err(_) => return Err("client handshake timeout".to_string()),
     }
-    let mut request = if first[0] == 0x05 {
-        read_socks5(&mut stream).await?
-    } else {
-        read_http(&mut stream, first[0]).await?
+    let mut request = match tokio::time::timeout(FIRST_REQUEST_TIMEOUT, async {
+        if first[0] == 0x05 {
+            read_socks5(&mut stream).await
+        } else {
+            read_http(&mut stream, first[0]).await
+        }
+    })
+    .await
+    {
+        Ok(result) => result?,
+        Err(_) => return Err("client request timeout".to_string()),
     };
 
     // For SOCKS5 and CONNECT the client sends its first real payload only after
@@ -143,7 +148,7 @@ async fn handle_client(mut stream: TcpStream, router: Arc<Router>) -> Result<(),
             }
         }
         let _ = stream.set_nodelay(true);
-        if let Err(err) = tokio::io::copy_bidirectional(&mut stream, &mut upstream).await {
+        if let Err(err) = relay(stream, upstream).await {
             eprintln!(
                 "ssr-proxy: relay {} via {} ended: {err}",
                 request.dest.key(),
@@ -159,6 +164,113 @@ async fn handle_client(mut stream: TcpStream, router: Arc<Router>) -> Result<(),
         "no usable node for {}: {last_error}",
         request.dest.key()
     ))
+}
+
+
+/// Relay bytes in both directions with bounded lingering close. A client that
+/// closes while the upstream keeps an idle keep-alive connection open must not
+/// leave the task (and its socket) alive forever. The first direction to end
+/// half-closes the peer, then the remaining direction continues while data
+/// flows and stops after `HALF_CLOSE_IDLE`.
+async fn relay<C, U>(client: C, upstream: U) -> Result<(), String>
+where
+    C: AsyncRead + AsyncWrite + Send + Unpin + 'static,
+    U: AsyncRead + AsyncWrite + Send + Unpin + 'static,
+{
+    let (mut client_read, mut client_write) = tokio::io::split(client);
+    let (mut upstream_read, mut upstream_write) = tokio::io::split(upstream);
+
+    let mut upload = tokio::spawn(async move {
+        let result = copy_stream(&mut client_read, &mut upstream_write, None).await;
+        if result.is_ok() {
+            let _ = tokio::time::timeout(Duration::from_secs(2), upstream_write.shutdown()).await;
+        }
+        result
+    });
+
+    let download = copy_stream(&mut upstream_read, &mut client_write, None);
+    tokio::select! {
+        upload_result = &mut upload => {
+            // Client closed its write side. Send FIN upstream (done in the
+            // upload task), then drain the response while bytes keep coming.
+            let upload_err = match upload_result {
+                Ok(Ok(_)) => None,
+                Ok(Err(err)) => Some(err.to_string()),
+                Err(err) => Some(format!("upload task: {err}")),
+            };
+            let download_result = copy_stream(&mut upstream_read, &mut client_write, Some(HALF_CLOSE_IDLE)).await;
+            let download_err = match download_result {
+                Ok(_) => None,
+                Err(err) if err.kind() == std::io::ErrorKind::TimedOut => None,
+                Err(err) => Some(err.to_string()),
+            };
+            if let Some(err) = upload_err.or(download_err) {
+                return Err(err);
+            }
+        }
+        download_result = download => {
+            // Upstream closed its write side. Propagate EOF to the client and
+            // let the client finish sending, but do not wait forever.
+            let download_err = match download_result {
+                Ok(_) => None,
+                Err(err) => Some(err.to_string()),
+            };
+            let _ = client_write.shutdown().await;
+            match tokio::time::timeout(HALF_CLOSE_IDLE, &mut upload).await {
+                Ok(Ok(Ok(_))) => {}
+                Ok(Ok(Err(err))) => {
+                    if let Some(err) = download_err {
+                        return Err(err);
+                    }
+                    return Err(err.to_string());
+                }
+                Ok(Err(err)) => {
+                    if let Some(err) = download_err {
+                        return Err(err);
+                    }
+                    return Err(format!("upload task: {err}"));
+                }
+                Err(_) => upload.abort(),
+            }
+            if let Some(err) = download_err {
+                return Err(err);
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn copy_stream<R, W>(
+    reader: &mut R,
+    writer: &mut W,
+    idle: Option<Duration>,
+) -> std::io::Result<u64>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let mut buf = [0u8; 16 * 1024];
+    let mut total = 0u64;
+    loop {
+        let n = match idle {
+            Some(limit) => match tokio::time::timeout(limit, reader.read(&mut buf)).await {
+                Ok(result) => result?,
+                Err(_) => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "relay idle timeout",
+                    ))
+                }
+            },
+            None => reader.read(&mut buf).await?,
+        };
+        if n == 0 {
+            return Ok(total);
+        }
+        writer.write_all(&buf[..n]).await?;
+        writer.flush().await?;
+        total += n as u64;
+    }
 }
 
 /// Drop the pinned route for `dest`, cool down the node and discard its pooled

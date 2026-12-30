@@ -2,13 +2,15 @@
 Description=Single-process SSR/AnyTLS subscription proxy with smart per-domain routing
 After=network-online.target
 Wants=network-online.target
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
 EnvironmentFile=%h/.config/ssr-proxy.env
 ExecStart=%h/.local/bin/ssr-proxy
 Restart=always
-RestartSec=3
+RestartSec=5
+LimitNOFILE=65536
 KillMode=control-group
 TimeoutStopSec=15
 

@@ -1,7 +1,10 @@
 //! Subscription fetching (HTTP/HTTPS with rustls) and parsing for SSR and AnyTLS links.
 
 use std::net::IpAddr;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -9,7 +12,7 @@ use tokio_rustls::TlsConnector;
 
 use crate::tls;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum NodeKind {
     Anytls { sni: Option<String>, insecure: bool },
     Ssr {
@@ -21,7 +24,7 @@ pub enum NodeKind {
     },
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SubNode {
     pub name: String,
     pub server: String,
@@ -94,6 +97,94 @@ pub async fn fetch_nodes(url: &str, excludes: &[String]) -> Result<Vec<SubNode>,
     }
     if nodes.is_empty() {
         return Err("no usable AnyTLS nodes in subscription".to_string());
+    }
+    Ok(nodes)
+}
+
+/// Fetch nodes and keep the last good result on disk. When the subscription
+/// endpoint is temporarily unreachable, fall back to the cached node list so
+/// the proxy still starts and serves with known-good nodes.
+pub async fn fetch_nodes_cached(
+    url: &str,
+    excludes: &[String],
+    data_dir: &Path,
+) -> Result<Vec<SubNode>, String> {
+    match fetch_nodes(url, excludes).await {
+        Ok(nodes) => {
+            save_node_cache(data_dir, &nodes);
+            Ok(nodes)
+        }
+        Err(err) => match load_node_cache(data_dir, excludes) {
+            Ok(nodes) => {
+                eprintln!(
+                    "ssr-proxy: subscription fetch failed ({err}); using cached {} nodes",
+                    nodes.len()
+                );
+                Ok(nodes)
+            }
+            Err(cache_err) => Err(format!("{err}; cached subscription unavailable: {cache_err}")),
+        },
+    }
+}
+
+fn cache_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("subscription-nodes.json")
+}
+
+pub fn save_node_cache(data_dir: &Path, nodes: &[SubNode]) {
+    if data_dir.as_os_str().is_empty() {
+        return;
+    }
+    let bytes = match serde_json::to_vec(nodes) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            eprintln!("ssr-proxy: serialize subscription cache: {err}");
+            return;
+        }
+    };
+    if let Err(err) = std::fs::create_dir_all(data_dir) {
+        eprintln!("ssr-proxy: create data dir {}: {err}", data_dir.display());
+        return;
+    }
+    let path = cache_path(data_dir);
+    let tmp = data_dir.join("subscription-nodes.json.tmp");
+    let write_result = (|| -> std::io::Result<()> {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        std::fs::rename(&tmp, &path)
+    })();
+    if let Err(err) = write_result {
+        eprintln!("ssr-proxy: write subscription cache {}: {err}", path.display());
+    }
+}
+
+pub fn load_node_cache(data_dir: &Path, excludes: &[String]) -> Result<Vec<SubNode>, String> {
+    if data_dir.as_os_str().is_empty() {
+        return Err("no data directory".to_string());
+    }
+    let path = cache_path(data_dir);
+    let bytes = std::fs::read(&path)
+        .map_err(|err| format!("read {}: {err}", path.display()))?;
+    let nodes: Vec<SubNode> = serde_json::from_slice(&bytes)
+        .map_err(|err| format!("parse {}: {err}", path.display()))?;
+    let nodes: Vec<SubNode> = nodes
+        .into_iter()
+        .filter(|node| {
+            let haystack = node.name.to_lowercase();
+            !excludes.iter().any(|keyword| haystack.contains(keyword))
+        })
+        .filter(|node| matches!(node.kind, NodeKind::Anytls { .. }))
+        .collect();
+    if nodes.is_empty() {
+        return Err(format!("{} has no usable AnyTLS nodes", path.display()));
     }
     Ok(nodes)
 }
